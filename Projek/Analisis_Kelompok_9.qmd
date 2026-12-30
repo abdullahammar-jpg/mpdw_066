@@ -1,0 +1,4645 @@
+---
+title: "Analisis MPDW"
+author: "Kelompok 9"
+format: 
+  html:
+    self-contained: true
+    embed-resources: true
+    toc: true                # Mengaktifkan daftar isi
+    toc-title: "Daftar Isi"
+    toc-depth: 3             # Atur kedalaman heading yang ingin ditampilkan
+    toc-location: left       # Lokasi daftar isi (left atau right)
+    number-sections: true    # Mengaktifkan penomoran otomatis pada judul
+    code-fold: false         # Tidak ada tombol untuk menyembunyikan kode
+    code-copy: true          # Tambahkan tombol untuk menyalin kode
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+# Library
+
+```{r}
+library(readr)
+library(dplyr)
+library(lubridate)
+library(rio)
+library(slider)
+library(ggplot2)
+library(tidyr)
+library(forecast)
+library(changepoint)
+library(breakfast)
+library(tseries)
+library(purrr)
+library(TSA)
+library(MASS)
+library(FinTS)
+library(slider)
+library(xgboost)
+library(Matrix)
+```
+
+```{r}
+options(
+  width = 250,              # lebar baris output (karakter)
+  max.print = 100000,       # batas elemen yang dicetak pada output base R
+  tibble.print_max = Inf,   # tampilkan semua baris tibble
+  tibble.print_min = Inf,
+  tibble.width = Inf,       # tampilkan semua kolom tibble
+  pillar.print_max = Inf,
+  pillar.print_min = Inf,
+  pillar.width = Inf,
+  dplyr.print_max = Inf,
+  dplyr.print_min = Inf,
+  dplyr.width = Inf
+)
+
+invisible(Sys.setlocale("LC_TIME", "C"))
+
+mode_labels <- c(
+  "Total" = "Total",
+  "Pintu Udara" = "Air",
+  "Pintu Laut" = "Sea",
+  "Pintu Darat" = "Land"
+)
+mode_en <- function(x) {
+  x <- as.character(x)
+  unname(ifelse(x %in% names(mode_labels), mode_labels[x], x))
+}
+mode_labeller <- ggplot2::as_labeller(mode_labels)
+```
+
+# Pre-Processing Data
+
+## Input Data
+
+```{r}
+# Input data menggunakan path yang sama seperti file QMD sebelumnya.
+raw <- readr::read_csv(
+  "D:\\Mine\\Kuliah Journey\\Semester 5\\MPDW\\Projek\\data\\kunjungan_wisatawan_mancanegara_2008_2026_fixed.csv",
+  show_col_types = FALSE
+)
+
+calendar <- readr::read_csv(
+  "D:\\Mine\\Kuliah Journey\\Semester 5\\MPDW\\Projek\\data\\kalender_dummy_2008_2027.csv",
+  show_col_types = FALSE
+)
+
+head(raw)
+head(calendar)
+```
+
+```{r}
+if (interactive()) {
+  View(raw)
+  View(calendar)
+}
+```
+
+## Konversi dan Pembentukan Seri
+
+```{r}
+month_map <- c(
+  'Januari' = 1, 'Februari' = 2, 'Maret' = 3, 'April' = 4,
+  'Mei' = 5, 'Juni' = 6, 'Juli' = 7, 'Agustus' = 8,
+  'September' = 9, 'Oktober' = 10, 'November' = 11, 'Desember' = 12
+)
+
+# Ambil subtotal tiap kategori moda, bukan baris detail atau agregat total.
+data_mode <- raw %>%
+  filter(Tipe_Baris == 'Subtotal_Kategori') %>%
+  mutate(
+    bulan_num = unname(month_map[Bulan]),
+    ds = as.Date(sprintf('%d-%02d-01', Tahun, bulan_num)),
+    Moda = Kategori_Pintu,
+    y = as.numeric(Jumlah_Kunjungan)
+  ) %>%
+  dplyr::select(ds, Tahun, bulan_num, Moda, y) %>%
+  arrange(Moda, ds)
+
+# Hapus placeholder nol untuk Oktober–Desember 2026.
+# Periode observasi terakhir ditentukan dari nilai kunjungan positif.
+last_observed <- data_mode %>%
+  filter(y > 0) %>%
+  summarise(last_date = max(ds)) %>%
+  pull(last_date)
+
+data_mode <- data_mode %>%
+  filter(ds <= last_observed, y > 0)
+
+if (any(is.na(data_mode$bulan_num)) || any(!is.finite(data_mode$y))) {
+  stop("Terdapat bulan yang tidak dikenali atau nilai kunjungan tidak valid.")
+}
+
+head(data_mode)
+```
+
+## Pembentukan Seri Total
+
+Seri Total dibentuk sebagai penjumlahan kunjungan pada tiga moda (pintu
+udara, laut, dan darat) untuk setiap bulan. Dengan demikian, empat seri
+yang dianalisis adalah Total, Pintu Udara, Pintu Laut, dan Pintu Darat.
+
+```{r}
+# Pastikan data tiga moda lengkap dan tidak mengandung nilai nol/negatif.
+if (any(!is.finite(data_mode$y)) || any(data_mode$y <= 0)) {
+  stop("Data moda harus bernilai positif dan finite sebelum transformasi ln.")
+}
+
+data_total <- data_mode %>%
+  dplyr::group_by(ds, Tahun, bulan_num) %>%
+  dplyr::summarise(y = sum(y, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::mutate(Moda = "Total") %>%
+  dplyr::select(ds, Tahun, bulan_num, Moda, y)
+
+data_mode <- bind_rows(data_mode, data_total) %>%
+  arrange(Moda, ds)
+
+# Pemeriksaan bahwa setiap seri memiliki satu observasi per bulan.
+data_mode %>%
+  group_by(Moda) %>%
+  summarise(
+    n = n(),
+    awal = min(ds),
+    akhir = max(ds),
+    ada_duplikasi = anyDuplicated(ds) > 0,
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Calendar features
+calendar_features <- calendar %>%
+  mutate(
+    ds = as.Date(ds),
+    month_sin = sin(2 * pi * bulan / 12),
+    month_cos = cos(2 * pi * bulan / 12),
+    D_Natal = as.integer(bulan == 12),
+    D_TahunBaru = as.integer(bulan == 1)
+  ) %>%
+  dplyr::select(ds, month_sin, month_cos, D_Ramadan, D_IdulFitri,
+         D_Imlek, D_Nyepi, D_Paskah, D_Natal, D_TahunBaru)
+```
+
+```{r}
+# Merge calendar with empat seri (Total, Udara, Laut, Darat)
+data <- data_mode %>%
+  left_join(calendar_features, by = 'ds') %>%
+  arrange(Moda, ds)
+```
+
+```{r}
+# Historical features (all features use information available before month t)
+data <- data %>%
+  group_by(Moda) %>%
+  arrange(ds, .by_group = TRUE) %>%
+  mutate(
+    lag_1 = lag(y, 1),
+    lag_2 = lag(y, 2),
+    lag_3 = lag(y, 3),
+    lag_6 = lag(y, 6),
+    lag_12 = lag(y, 12),
+    roll_mean_3 = lag(y, 1) %>% slider::slide_dbl(mean, .before = 2, .complete = TRUE),
+    roll_mean_6 = lag(y, 1) %>% slider::slide_dbl(mean, .before = 5, .complete = TRUE),
+    roll_mean_12 = lag(y, 1) %>% slider::slide_dbl(mean, .before = 11, .complete = TRUE),
+    roll_sd_3 = lag(y, 1) %>% slider::slide_dbl(sd, .before = 2, .complete = TRUE),
+    roll_sd_6 = lag(y, 1) %>% slider::slide_dbl(sd, .before = 5, .complete = TRUE),
+    roll_sd_12 = lag(y, 1) %>% slider::slide_dbl(sd, .before = 11, .complete = TRUE),
+    growth_1 = lag(y, 1) / lag(y, 2) - 1
+  ) %>%
+  ungroup()
+```
+
+# EDA
+
+```{r}
+# Data observasi untuk EDA
+eda_data <- data %>%
+  arrange(Moda, ds) %>%
+  mutate(
+    tahun = year(ds),
+    bulan = month(ds),
+    nama_bulan = factor(month.name[month(ds)], levels = month.name)
+  )
+
+# Ringkasan jumlah observasi
+eda_data %>%
+  group_by(Moda) %>%
+  summarise(
+    n_observasi = n(),
+    awal_periode = min(ds),
+    akhir_periode = max(ds),
+    total_kunjungan = sum(y, na.rm = TRUE),
+    rata_rata = mean(y, na.rm = TRUE),
+    median = median(y, na.rm = TRUE),
+    minimum = min(y, na.rm = TRUE),
+    maksimum = max(y, na.rm = TRUE),
+    sd = sd(y, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+## Line Plot
+
+```{r}
+ggplot(eda_data, aes(x = ds, y = y)) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "International Tourist Arrivals",
+    subtitle = "By entry mode, 2008–2026",
+    x = "Year",
+    y = "Arrivals",
+    caption = "Source: International tourist arrival data (BPS)"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Keempat seri memperlihatkan karakteristik tren yang berbeda. Namun,
+terdapat satu perubahan yang sangat dominan, yaitu penurunan kunjungan
+pada periode pandemi COVID-19 dan pemulihan setelahnya. Kondisi ini
+mengindikasikan adanya kemungkinan perubahan struktural yang perlu
+dianalisis lebih lanjut menggunakan WCM dengan GSA.
+
+## Pola Musiman
+
+```{r}
+ggplot(eda_data, aes(x = nama_bulan, y = y)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Distribution of International Tourist Arrivals by Month",
+    x = "Month",
+    y = "Arrivals"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Keempat seri memperlihatkan profil musiman yang berbeda. Pintu udara
+memiliki pola peningkatan yang cukup jelas menjelang pertengahan tahun,
+sedangkan pintu laut dan darat memperlihatkan pola yang lebih
+berfluktuasi. Temuan ini mendukung penggunaan representasi musiman dalam
+komponen XGBoost.
+
+```{r}
+# Memisahkan data berdasarkan moda
+data_split <- split(data_mode, data_mode$Moda) # Menggunakan data_mode dari langkah sebelumnya
+
+# Seasonal plot untuk setiap moda
+for (moda in names(data_split)) {
+  
+  df <- data_split[[moda]] %>%
+    arrange(ds)
+  
+  # Membentuk time series bulanan
+  ts_data <- ts(
+    df$y,
+    start = c(
+      year(min(df$ds)),
+      month(min(df$ds))
+    ),
+    frequency = 12
+  )
+  
+  # Seasonal plot
+  p <- ggseasonplot(
+    ts_data,
+    year.labels = TRUE,
+    year.labels.left = FALSE,
+    year.labels.size = 0.1,
+    continuous = TRUE
+  ) +
+    labs(
+      title = paste("Seasonal Plot -", mode_en(moda)),
+      x = "Month",
+      y = "Arrivals",
+      color = "Year"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(face = "bold", size = 12),
+      legend.position = "none"
+    )
+  
+  print(p)
+}
+```
+
+## Rerata Kunjungan Bulanan
+
+```{r}
+seasonal_profile <- eda_data %>%
+  group_by(Moda, bulan, nama_bulan) %>%
+  summarise(
+    rata_rata = mean(y, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(
+  seasonal_profile,
+  aes(x = nama_bulan, y = rata_rata, group = Moda)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Seasonal Profile of International Tourist Arrivals",
+    x = "Month",
+    y = "Mean Arrivals"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Profil musiman setiap seri selanjutnya dibandingkan berdasarkan pola
+bulanan.
+
+## Dekomposisi
+
+```{r}
+# Membuat hasil STL decomposition
+stl_results <- data %>%
+  arrange(Moda, ds) %>%
+  group_by(Moda) %>%
+  group_split() %>%
+  setNames(unique(data$Moda)) %>%
+  lapply(function(df) {
+    
+    ts_data <- ts(
+      df$y,
+      start = c(
+        year(min(df$ds)),
+        month(min(df$ds))
+      ),
+      frequency = 12
+    )
+    
+    stl(
+      ts_data,
+      s.window = "periodic",
+      robust = TRUE
+    )
+  })
+
+# Menampilkan plot masing-masing moda
+for (moda in names(stl_results)) {
+  
+  p <- autoplot(stl_results[[moda]]) +
+    labs(
+      title = paste("STL Decomposition -", mode_en(moda)),
+      x = "Year",
+      y = "Arrivals"
+    ) +
+    theme_minimal()
+  
+  print(p)
+}
+```
+
+**Darat:** Kunjungan wisman melalui pintu darat menunjukkan perubahan
+level yang kuat sepanjang periode pengamatan. Komponen tren menjadi
+karakteristik yang dominan, sedangkan pola musiman relatif lebih kecil.
+
+**Laut:** Pintu laut memiliki pola tren yang mengalami perubahan
+signifikan akibat pandemi. Bersarnya remainder pada periode tersebut,
+mengindikasikan adanya kejadian ekstrem yang perlu diperhatikan oleh
+model.
+
+**Udara:** Pintu udara memiliki komponen tren dan musiman yang sama-sama
+penting. Oleh karena itu, model peramalan perlu mampu menangkap pola
+musiman sekaligus perubahan level kunjungan akibat kejadian ekstrem.
+
+## Perkembangan Kunjungan
+
+```{r}
+annual_data <- eda_data %>%
+  group_by(Moda, tahun) %>%
+  summarise(
+    total_kunjungan = sum(y, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(annual_data, aes(x = tahun, y = total_kunjungan)) +
+  geom_col() +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Annual International Tourist Arrivals",
+    x = "Year",
+    y = "Total Arrivals"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Pintu udara merupakan moda dengan kontribusi jumlah kunjungan terbesar,
+diikuti pintu laut dan pintu darat. Ketiga moda mengalami dampak
+pandemi, tetapi tingkat penurunan dan pola pemulihannya berbeda.
+
+## Distribusi dan Volatilitas
+
+```{r}
+eda_data %>%
+  group_by(Moda) %>%
+  summarise(
+    mean = mean(y, na.rm = TRUE),
+    sd = sd(y, na.rm = TRUE),
+    cv = sd / mean,
+    skewness = moments::skewness(y, na.rm = TRUE),
+    kurtosis = moments::kurtosis(y, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+# Data Split
+
+```{r}
+# Mengambil data observasi aktual
+data <- data %>%
+  filter(ds >= as.Date("2008-01-01"),
+         ds <= as.Date("2026-09-01")) %>%
+  arrange(Moda, ds)
+
+# Data training
+train_data <- data %>%
+  filter(ds <= as.Date("2022-12-01"))
+
+# Data testing
+test_data <- data %>%
+  filter(ds >= as.Date("2023-01-01"))
+```
+
+```{r}
+# Koefisien variasi khusus data training untuk digunakan pada Table 1.
+cv_training <- train_data %>%
+  group_by(Moda) %>%
+  summarise(
+    Mean_Training = mean(y, na.rm = TRUE),
+    SD_Training = sd(y, na.rm = TRUE),
+    CV_Training = SD_Training / abs(Mean_Training),
+    .groups = "drop"
+  )
+
+cv_training
+```
+
+```{r}
+# Jumlah observasi setiap moda
+train_data %>%
+  count(Moda, name = "n_train")
+
+test_data %>%
+  count(Moda, name = "n_test")
+
+# Memeriksa rentang periode
+train_data %>%
+  summarise(
+    periode_awal = min(ds),
+    periode_akhir = max(ds),
+    jumlah_observasi = n_distinct(ds)
+  )
+
+test_data %>%
+  summarise(
+    periode_awal = min(ds),
+    periode_akhir = max(ds),
+    jumlah_observasi = n_distinct(ds)
+  )
+```
+
+## Plot Deret Waktu Training dan Testing
+
+```{r}
+plot_split_data <- bind_rows(
+  train_data %>% mutate(Periode = "Training"),
+  test_data %>% mutate(Periode = "Testing")
+) %>%
+  mutate(
+    Periode = factor(Periode, levels = c("Training", "Testing")),
+    Moda = factor(Moda, levels = c("Total", "Pintu Udara",
+                                   "Pintu Laut", "Pintu Darat"))
+  )
+
+ggplot(plot_split_data, aes(x = ds, y = y, color = Periode)) +
+  geom_line(linewidth = 0.65) +
+  geom_vline(
+    xintercept = as.numeric(as.Date("2023-01-01")),
+    linetype = "dashed", color = "grey35"
+  ) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  scale_color_manual(values = c("Training" = "steelblue",
+                                "Testing" = "darkorange")) +
+  labs(
+    title = "International Tourist Arrivals: Training and Testing Periods",
+    subtitle = "Train-test split at January 2023",
+    x = "Period", y = "Arrivals", color = "Data"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+# Deskriptif
+
+```{r}
+# Menggabungkan data dengan label periode
+summary_data <- bind_rows(
+  data %>% mutate(Dataset = "Full"),
+  train_data %>% mutate(Dataset = "Training"),
+  test_data %>% mutate(Dataset = "Testing")
+) %>%
+  group_by(Dataset, Moda) %>%
+  summarise(
+    Jumlah_Observasi = n(),
+    Periode_Awal = min(ds),
+    Periode_Akhir = max(ds),
+    Mean = mean(y, na.rm = TRUE),
+    SD = sd(y, na.rm = TRUE),
+    Minimum = min(y, na.rm = TRUE),
+    Median = median(y, na.rm = TRUE),
+    Maksimum = max(y, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(Moda, factor(Dataset, levels = c("Full", "Training", "Testing")))
+
+summary_data
+```
+
+# Stasioneritas
+
+## Stasioneritas dalam Ragam: Transformasi Box-Cox
+
+Tahap pertama adalah menstabilkan ragam sebelum menguji stasioneritas
+dalam rataan. Parameter Box-Cox diestimasi hanya menggunakan data
+training (Januari 2008–Desember 2022), kemudian parameter yang sama
+diterapkan pada data training, testing, dan keseluruhan data. Dengan
+demikian, informasi dari periode testing tidak digunakan untuk memilih
+parameter transformasi.
+
+Transformasi Box-Cox didefinisikan sebagai:
+
+\$\$T\_{lambda(y)}=
+
+\begin{cases}
+\dfrac{y^\lambda-1}{\lambda}, & \lambda\ne 0,\\
+\ln(y), & \lambda=0.
+\end{cases}
+
+\$\$
+
+```{r}
+# Estimasi lambda Box-Cox menggunakan profile likelihood
+boxcox_profile <- function(x, moda) {
+  
+  x <- as.numeric(x)
+  
+  if (length(x) < 2 || any(!is.finite(x)) || any(x <= 0)) {
+    stop(paste(
+      "Data harus minimal dua observasi, positif, dan finite:",
+      moda
+    ))
+  }
+  
+  n <- length(x)
+  lambda_grid <- seq(-2, 2, by = 0.01)
+  
+  # Komponen Jacobian
+  sum_log_x <- sum(log(x))
+  
+  # Menghitung profile log-likelihood
+  loglik <- sapply(lambda_grid, function(lambda) {
+    
+    if (abs(lambda) < 1e-8) {
+      z <- log(x)
+    } else {
+      z <- (x^lambda - 1) / lambda
+    }
+    
+    rss <- sum((z - mean(z))^2)
+    
+    -n / 2 * log(rss / n) +
+      (lambda - 1) * sum_log_x
+  })
+  
+  # Lambda optimal
+  lambda_hat <- lambda_grid[which.max(loglik)]
+  
+  # Batas interval kepercayaan 95%
+  cutoff <- max(loglik) - qchisq(0.95, df = 1) / 2
+  
+  lambda_ci <- lambda_grid[loglik >= cutoff]
+  
+  tibble::tibble(
+    Moda = moda,
+    Lambda = lambda_hat,
+    Batas_Bawah = min(lambda_ci),
+    Batas_Atas = max(lambda_ci),
+    Lambda_Nol_Termasuk =
+      min(lambda_ci) <= 0 && max(lambda_ci) >= 0
+  )
+}
+
+# Estimasi lambda untuk setiap moda
+lambda_results <- dplyr::bind_rows(
+  lapply(unique(train_data$Moda), function(m) {
+    boxcox_profile(
+      x = train_data$y[train_data$Moda == m],
+      moda = m
+    )
+    
+  })
+)
+
+lambda_results
+```
+
+```{r}
+# Fungsi transformasi dan invers Box-Cox.
+boxcox_transform <- function(y, lambda) {
+  if (any(!is.finite(y)) || any(y <= 0)) {
+    stop("Box-Cox hanya dapat diterapkan pada nilai positif dan finite.")
+  }
+  if (abs(lambda) < 1e-8) log(y) else (y^lambda - 1) / lambda
+}
+
+boxcox_inverse <- function(z, lambda) {
+  if (abs(lambda) < 1e-8) return(exp(z))
+  base <- lambda * z + 1
+  base[base <= 0] <- NA_real_
+  base^(1 / lambda)
+}
+
+lambda_by_moda <- setNames(lambda_results$Lambda, lambda_results$Moda)
+
+transform_by_moda <- function(df) {
+  df %>%
+    group_by(Moda) %>%
+    group_modify(~ {
+      lambda <- unname(lambda_by_moda[as.character(.y$Moda)])
+      .x %>% mutate(y_transform = boxcox_transform(y, lambda))
+    }) %>%
+    ungroup()
+}
+
+data <- transform_by_moda(data)
+train_data <- transform_by_moda(train_data)
+test_data <- transform_by_moda(test_data)
+
+# Wrapper dipertahankan agar bagian SARIMA dan Hybrid memakai transformasi
+# dan invers yang konsisten untuk setiap moda.
+log_transform_moda <- function(y, moda = NULL) {
+  if (is.null(moda) || length(moda) != 1 || is.na(moda)) {
+    stop("Argumen moda harus diisi untuk memilih lambda Box-Cox.")
+  }
+  z <- boxcox_transform(as.numeric(y), unname(lambda_by_moda[as.character(moda)]))
+  if (moda == "Pintu Darat") z <- log(z)
+  z
+}
+
+inv_log_transform_moda <- function(x, moda = NULL) {
+  if (is.null(moda) || length(moda) != 1 || is.na(moda)) {
+    stop("Argumen moda harus diisi untuk memilih lambda Box-Cox.")
+  }
+  
+  x <- as.numeric(x)
+  
+  # Membalik transformasi log tambahan untuk Pintu Darat
+  if (moda == "Pintu Darat") {
+    x <- exp(x)
+  }
+  
+  # Membalik transformasi Box-Cox
+  boxcox_inverse(
+    x,
+    unname(lambda_by_moda[as.character(moda)])
+  )
+}
+
+moda_list <- c("Total", "Pintu Udara", "Pintu Laut", "Pintu Darat")
+
+# Pemeriksaan hasil transformasi dan perubahan skala ragam.
+variance_check <- bind_rows(
+  train_data %>% mutate(Tahap = "Sebelum Box-Cox", Nilai = y),
+  train_data %>% mutate(Tahap = "Sesudah Box-Cox", Nilai = y_transform)
+) %>%
+  group_by(Moda, Tahap) %>%
+  summarise(
+    N = n(), Mean = mean(Nilai), SD = sd(Nilai),
+    CV = SD / abs(Mean),
+    Minimum = min(Nilai), Maksimum = max(Nilai),
+    .groups = "drop"
+  )
+
+variance_check
+```
+
+```{r}
+# Plot deret sebelum dan sesudah transformasi untuk menilai kestabilan
+# ragam secara visual.
+variance_plot <- bind_rows(
+  train_data %>% transmute(ds, Moda, Tahap = "Before Box-Cox", Nilai = y),
+  train_data %>% transmute(ds, Moda, Tahap = "After Box-Cox", Nilai = y_transform)
+) %>%
+  mutate(Tahap = factor(Tahap, levels = c("Before Box-Cox", "After Box-Cox")))
+
+ggplot(variance_plot, aes(ds, Nilai)) +
+  geom_line(linewidth = 0.55) +
+  facet_grid(Tahap ~ Moda, scales = "free_y",
+             labeller = labeller(Moda = mode_labeller)) +
+  labs(
+    title = "Variance Stationarity Check",
+    subtitle = "Training series before and after the Box-Cox transformation",
+    x = "Period", y = "Value"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Rolling standard deviation sebagai pemeriksaan pendukung kestabilan
+# ragam. Jendela 12 bulan digunakan untuk data bulanan.
+rolling_variance <- train_data %>%
+  group_by(Moda) %>%
+  arrange(ds, .by_group = TRUE) %>%
+  mutate(
+    SD_Rolling_Asli = slider::slide_dbl(y, sd, .before = 11, .complete = TRUE),
+    SD_Rolling_BoxCox = slider::slide_dbl(
+      y_transform, sd, .before = 11, .complete = TRUE
+    )
+  ) %>%
+  ungroup()
+
+ggplot(rolling_variance, aes(ds)) +
+  geom_line(aes(y = SD_Rolling_Asli, color = "Before Box-Cox")) +
+  geom_line(aes(y = SD_Rolling_BoxCox, color = "After Box-Cox")) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  labs(
+    title = "12-Month Rolling Standard Deviation",
+    x = "Period", y = "Rolling standard deviation", color = "Stage"
+  ) +
+  theme_minimal()
+```
+
+Pemilihan lambda dilakukan dengan profile likelihood. Interval
+kepercayaan lambda digunakan untuk menilai apakah transformasi logaritma
+(lambda = 0) masih layak; transformasi yang diterapkan tetap menggunakan
+lambda optimum. Plot deret dan simpangan baku bergerak digunakan sebagai
+pemeriksaan visual pendukung. Transformasi tidak otomatis menjamin ragam
+sepenuhnya konstan, sehingga hasilnya tetap perlu dinilai dari grafik.
+
+```{r}
+# Box-Cox Pintu Udara menggunakan y_transform
+bc_udara <- MASS::boxcox(
+  lm(
+    y_transform ~ 1,
+    data = data.frame(
+      y_transform = train_data$y_transform[
+        train_data$Moda == "Pintu Udara"
+      ]
+    )
+  ),
+  lambda = seq(-2, 2, by = 0.01),
+  plotit = FALSE
+)
+
+# Lambda optimal
+lambda_udara <- bc_udara$x[which.max(bc_udara$y)]
+
+# Selang kepercayaan 95%
+ci_lambda_udara <- bc_udara$x[
+  bc_udara$y > max(bc_udara$y) -
+    0.5 * qchisq(0.95, 1)
+]
+
+# Batas bawah dan batas atas
+ci_lower_udara <- min(ci_lambda_udara)
+ci_upper_udara <- max(ci_lambda_udara)
+
+c(
+  Lambda = lambda_udara,
+  Batas_Bawah = ci_lower_udara,
+  Batas_Atas = ci_upper_udara
+)
+```
+
+```{r}
+# Box-Cox Pintu Darat menggunakan y_transform
+bc_darat <- MASS::boxcox(
+  lm(
+    y_transform ~ 1,
+    data = data.frame(
+      y_transform = train_data$y_transform[
+        train_data$Moda == "Pintu Darat"
+      ]
+    )
+  ),
+  lambda = seq(-2, 2, by = 0.01),
+  plotit = FALSE
+)
+
+# Lambda optimal
+lambda_darat <- bc_darat$x[which.max(bc_darat$y)]
+
+# Selang kepercayaan 95%
+ci_lambda_darat <- bc_darat$x[
+  bc_darat$y > max(bc_darat$y) -
+    0.5 * qchisq(0.95, 1)
+]
+
+# Batas bawah dan batas atas
+ci_lower_darat <- min(ci_lambda_darat)
+ci_upper_darat <- max(ci_lambda_darat)
+
+c(
+  Lambda = lambda_darat,
+  Batas_Bawah = ci_lower_darat,
+  Batas_Atas = ci_upper_darat
+)
+```
+
+```{r}
+# Box-Cox Pintu Laut menggunakan y_transform
+bc_laut <- MASS::boxcox(
+  lm(
+    y_transform ~ 1,
+    data = data.frame(
+      y_transform = train_data$y_transform[
+        train_data$Moda == "Pintu Laut"
+      ]
+    )
+  ),
+  lambda = seq(-2, 2, by = 0.01),
+  plotit = FALSE
+)
+
+# Lambda optimal
+lambda_laut <- bc_laut$x[which.max(bc_laut$y)]
+
+# Selang kepercayaan 95%
+ci_lambda_laut <- bc_laut$x[
+  bc_laut$y > max(bc_laut$y) -
+    0.5 * qchisq(0.95, 1)
+]
+
+# Batas bawah dan batas atas
+ci_lower_laut <- min(ci_lambda_laut)
+ci_upper_laut <- max(ci_lambda_laut)
+
+c(
+  Lambda = lambda_laut,
+  Batas_Bawah = ci_lower_laut,
+  Batas_Atas = ci_upper_laut
+)
+```
+
+```{r}
+# Box-Cox Total menggunakan y_transform
+bc_total <- MASS::boxcox(
+  lm(
+    y_transform ~ 1,
+    data = data.frame(
+      y_transform = train_data$y_transform[
+        train_data$Moda == "Total"
+      ]
+    )
+  ),
+  lambda = seq(-2, 2, by = 0.01),
+  plotit = FALSE
+)
+
+# Lambda optimal
+lambda_total <- bc_total$x[which.max(bc_total$y)]
+
+# Selang kepercayaan 95%
+ci_lambda_total <- bc_total$x[
+  bc_total$y > max(bc_total$y) -
+    0.5 * qchisq(0.95, 1)
+]
+
+# Batas bawah dan batas atas
+ci_lower_total <- min(ci_lambda_total)
+ci_upper_total <- max(ci_lambda_total)
+
+c(
+  Lambda = lambda_total,
+  Batas_Bawah = ci_lower_total,
+  Batas_Atas = ci_upper_total
+)
+```
+
+Semua moda dan total sudah stasioner dalam ragam, kec darat.
+
+### Penanganan
+
+```{r}
+# Transformasi ln pada y_transform Pintu Darat
+train_data <- train_data %>%
+  dplyr::mutate(
+    y_transform = ifelse(
+      Moda == "Pintu Darat",
+      log(y_transform),
+      y_transform
+    )
+  )
+```
+
+```{r}
+# Box-Cox pada hasil ln(y_transform) Pintu Darat
+bc_darat_ln <- MASS::boxcox(
+  lm(
+    y_transform ~ 1,
+    data = data.frame(
+      y_transform = train_data$y_transform[
+        train_data$Moda == "Pintu Darat"
+      ]
+    )
+  ),
+  lambda = seq(-2, 2, by = 0.01),
+  plotit = FALSE
+)
+
+# Lambda optimal
+lambda_darat_ln <- bc_darat_ln$x[
+  which.max(bc_darat_ln$y)
+]
+
+# Selang kepercayaan 95%
+ci_lambda_darat_ln <- bc_darat_ln$x[
+  bc_darat_ln$y > max(bc_darat_ln$y) -
+    0.5 * qchisq(0.95, 1)
+]
+
+# Batas bawah dan batas atas
+ci_lower_darat_ln <- min(ci_lambda_darat_ln)
+ci_upper_darat_ln <- max(ci_lambda_darat_ln)
+
+c(
+  Lambda = lambda_darat_ln,
+  Batas_Bawah = ci_lower_darat_ln,
+  Batas_Atas = ci_upper_darat_ln
+)
+```
+
+### Validasi Konsistensi Pipeline Transformasi
+
+Blok berikut memeriksa bahwa transformasi yang digunakan pada data
+training, full period, dan testing berada pada skala yang sama. Untuk
+Land, skala akhir adalah log dari hasil Box-Cox. Pemeriksaan ini tidak
+mengubah data atau mengestimasi ulang model.
+
+```{r}
+# Audit transformasi akhir tanpa mengubah objek data yang sudah ada.
+audit_transform_split <- function(df, split_name,
+                                  land_log_already_applied = FALSE) {
+  df %>%
+    dplyr::group_by(Moda) %>%
+    dplyr::group_modify(~ {
+      moda <- as.character(.y$Moda[[1]])
+
+      # Skala akhir yang diharapkan dari data mentah.
+      z_expected <- log_transform_moda(.x$y, moda)
+
+      # train_data sudah mendapat log tambahan untuk Land pada bagian
+      # Penanganan; data dan test_data masih Box-Cox sehingga log
+      # diterapkan hanya untuk pembandingan di dalam audit ini.
+      z_reference <- as.numeric(.x$y_transform)
+      if (!land_log_already_applied && moda == "Pintu Darat") {
+        z_reference <- log(z_reference)
+      }
+
+      # Periksa apakah inverse transformation mengembalikan skala asli.
+      y_roundtrip <- inv_log_transform_moda(z_expected, moda)
+
+      tibble::tibble(
+        N = nrow(.x),
+        Max_Abs_Transform_Difference = max(
+          abs(z_expected - z_reference), na.rm = TRUE
+        ),
+        Max_Relative_Inverse_Error = max(
+          abs(y_roundtrip - .x$y) / pmax(1, abs(.x$y)),
+          na.rm = TRUE
+        )
+      )
+    }) %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(Dataset = split_name, .before = 1)
+}
+
+land_transform_audit <- dplyr::bind_rows(
+  audit_transform_split(
+    train_data, "Training", land_log_already_applied = TRUE
+  ),
+  audit_transform_split(
+    data, "Full period", land_log_already_applied = FALSE
+  ),
+  audit_transform_split(
+    test_data, "Testing", land_log_already_applied = FALSE
+  )
+) %>%
+  dplyr::arrange(
+    factor(Moda, levels = moda_list),
+    factor(Dataset, levels = c("Training", "Full period", "Testing"))
+  )
+
+land_transform_audit
+
+# Hentikan render jika skala transformasi tidak konsisten atau
+# inverse transformation tidak mengembalikan data ke skala aslinya.
+if (
+  any(!is.finite(land_transform_audit$Max_Abs_Transform_Difference)) ||
+  any(!is.finite(land_transform_audit$Max_Relative_Inverse_Error)) ||
+  max(land_transform_audit$Max_Abs_Transform_Difference) > 1e-8 ||
+  max(land_transform_audit$Max_Relative_Inverse_Error) > 1e-8
+) {
+  stop("Validasi pipeline transformasi gagal. Periksa transformasi Land.")
+}
+```
+
+## Stasioneritas dalam Rataan
+
+Setelah transformasi ragam, stasioneritas dalam rataan diperiksa pada
+data training menggunakan plot deret, ACF, ADF, dan KPSS. Sesuai alur
+Pertemuan 8, pemeriksaan ACF juga memperhatikan lag musiman 12, 24, 36,
+dan seterusnya.
+
+```{r}
+# Plot deret Box-Cox hasil transformasi.
+for (moda in moda_list) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  print(
+    autoplot(ts(x, frequency = 12, start = c(2008, 1))) +
+      labs(title = paste("Box-Cox Transformed Series -", mode_en(moda)),
+           x = "Year", y = "T(y)") +
+      theme_minimal()
+  )
+}
+```
+
+```{r}
+# ACF sampai lag 48 dan ringkasan nilai ACF pada lag musiman.
+acf_seasonal_summary <- lapply(moda_list, function(moda) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  acf_obj <- stats::acf(x, lag.max = 48, plot = FALSE)
+  tibble(
+    Moda = moda,
+    Lag = as.integer(round(acf_obj$lag[, , 1] * length(x))),
+    ACF = as.numeric(acf_obj$acf)
+  ) %>% filter(Lag %in% c(12, 24, 36, 48))
+}) %>% bind_rows()
+
+acf_seasonal_summary
+
+for (moda in moda_list) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  print(ggAcf(x, lag.max = 48) +
+          labs(title = paste("ACF after Box-Cox -", mode_en(moda))))
+}
+```
+
+```{r}
+# Plot ACF pada lag tertentu
+moda_plot <- c("Pintu Udara", "Pintu Laut", "Pintu Darat", "Total")
+lag_selected <- c(12, 24, 36, 48)
+
+for (moda in moda_plot) {
+  
+  # Mengambil data berdasarkan moda
+  x <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(y_transform)
+  
+  # Memastikan data numerik dan tidak mengandung NA
+  x <- as.numeric(x)
+  
+  if (any(!is.finite(x))) {
+    warning(paste("Terdapat NA/Inf pada data", moda))
+    next
+  }
+  
+  # Menghitung ACF sampai lag 48
+  acf_obj <- stats::acf(
+    x,
+    lag.max = 48,
+    plot = FALSE
+  )
+  
+  # Mengambil ACF langsung berdasarkan indeks
+  selected_acf <- as.numeric(acf_obj$acf)[lag_selected + 1]
+  
+  # Membuat diagram batang
+  y_range <- range(c(0, selected_acf))
+  padding <- max(diff(y_range) * 0.1, 0.05)
+  
+  barplot(
+    selected_acf,
+    names.arg = lag_selected,
+    main = paste("ACF at Seasonal Lags -", mode_en(moda)),
+    xlab = "Lag",
+    ylab = "ACF",
+    ylim = c(y_range[1] - padding, y_range[2] + padding),
+    col = "gray",
+    border = "black"
+  )
+  
+  abline(h = 0, lty = 2)
+}
+```
+
+```{r}
+# Uji ADF dan KPSS pada deret hasil Box-Cox sebelum differencing.
+stationarity_raw <- train_data %>%
+  group_by(Moda) %>%
+  group_modify(~ {
+    x <- .x$y_transform
+    adf_result <- tseries::adf.test(x)
+    kpss_result <- tseries::kpss.test(x, null = "Level")
+    tibble(
+      ADF_Statistic = as.numeric(adf_result$statistic),
+      ADF_pvalue = adf_result$p.value,
+      KPSS_Statistic = as.numeric(kpss_result$statistic),
+      KPSS_pvalue = kpss_result$p.value,
+      Stasioner_ADF = adf_result$p.value < 0.05,
+      Stasioner_KPSS = kpss_result$p.value >= 0.05
+    )
+  }) %>% ungroup()
+
+stationarity_raw
+```
+
+Data tidak stasioner dalam rataan.
+
+## Pembedaan Non-Musiman dan Musiman
+
+Jika deret belum stasioner dalam rataan, pembedaan dilakukan secara
+bertahap. Pertama diterapkan pembedaan non-musiman (d), kemudian
+pembedaan musiman dengan periode 12 (D). Setelah setiap tahap, plot
+deret, ACF pada lag 12, 24, 36, dan uji ADF serta KPSS diperiksa
+kembali. Pembedaan musiman di R harus ditulis `diff(x, lag = 12)`, bukan
+`diff(x, 12)`, karena argumen posisi kedua pada `diff()` adalah
+`differences`.
+
+```{r}
+# Fungsi uji stasioneritas dalam rataan.
+check_mean_stationarity <- function(x) {
+  adf_result <- tryCatch(tseries::adf.test(x), error = function(e) NULL)
+  kpss_result <- tryCatch(tseries::kpss.test(x, null = "Level"), error = function(e) NULL)
+  adf_p <- if (is.null(adf_result)) NA_real_ else adf_result$p.value
+  kpss_p <- if (is.null(kpss_result)) NA_real_ else kpss_result$p.value
+  tibble(
+    ADF_pvalue = adf_p, KPSS_pvalue = kpss_p,
+    Stasioner_ADF = !is.na(adf_p) && adf_p < 0.05,
+    Stasioner_KPSS = !is.na(kpss_p) && kpss_p >= 0.05,
+    Stasioner_Keduanya = !is.na(adf_p) && !is.na(kpss_p) &&
+      adf_p < 0.05 && kpss_p >= 0.05
+  )
+}
+
+# Tentukan d dan D secara bertahap, dengan batas maksimum untuk mencegah
+# over-differencing. Prioritaskan kombinasi differencing paling rendah.
+find_stationary_orders <- function(x, seasonal_period = 12, max_d = 2, max_D = 1) {
+  candidates <- expand.grid(d = 0:max_d, D = 0:max_D) %>%
+    arrange(d + D, d, D)
+
+  for (i in seq_len(nrow(candidates))) {
+    d <- candidates$d[i]
+    D <- candidates$D[i]
+    z <- x
+    if (d > 0) z <- diff(z, differences = d)
+    if (D > 0) z <- diff(z, lag = seasonal_period, differences = D)
+    if (length(z) < 30 || any(!is.finite(z))) next
+    tests <- check_mean_stationarity(as.numeric(z))
+    if (isTRUE(tests$Stasioner_Keduanya)) {
+      return(tibble(d = d, D = D,
+                    ADF_pvalue = tests$ADF_pvalue,
+                    KPSS_pvalue = tests$KPSS_pvalue,
+                    Status = "Stasioner"))
+    }
+  }
+
+  # Jika uji formal belum sepakat sampai batas maksimum, kembalikan
+  # differencing paling tinggi yang telah dicoba beserta statusnya.
+  d <- max_d; D <- max_D
+  z <- diff(x, differences = d)
+  z <- diff(z, lag = seasonal_period, differences = D)
+  tests <- check_mean_stationarity(as.numeric(z))
+  tibble(d = d, D = D, ADF_pvalue = tests$ADF_pvalue,
+         KPSS_pvalue = tests$KPSS_pvalue,
+         Status = "Belum memenuhi kedua uji; evaluasi plot/struktur deret")
+}
+
+stationarity_orders <- train_data %>%
+  group_by(Moda) %>%
+  group_modify(~ {
+    x <- .x$y_transform
+    find_stationary_orders(x)
+  }) %>%
+  ungroup()
+
+stationarity_orders
+```
+
+```{r}
+# Simpan orde differencing yang dipilih untuk setiap moda.
+d_by_moda <- setNames(stationarity_orders$d, stationarity_orders$Moda)
+D_by_moda <- setNames(stationarity_orders$D, stationarity_orders$Moda)
+
+# Validasi hasil differencing dengan plot, ACF/PACF, ADF, dan KPSS.
+stationary_series <- list()
+stationarity_after_diff <- list()
+for (moda in moda_list) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  d <- unname(d_by_moda[moda])
+  D <- unname(D_by_moda[moda])
+  z <- x
+  if (d > 0) z <- diff(z, differences = d)
+  if (D > 0) z <- diff(z, lag = 12, differences = D)
+  stationary_series[[moda]] <- z
+  stationarity_after_diff[[moda]] <- check_mean_stationarity(z) %>%
+    mutate(Moda = moda, d = d, D = D, .before = 1)
+
+  print(autoplot(ts(z, frequency = 12)) +
+          labs(title = paste("Differenced Series -", mode_en(moda)),
+               subtitle = paste("d =", d, "; D =", D, "; period = 12"),
+               x = "Time", y = "Differenced series") + theme_minimal())
+  print(ggAcf(z, lag.max = 48) +
+          labs(title = paste("ACF after Differencing -", mode_en(moda))))
+  print(ggPacf(z, lag.max = 48) +
+          labs(title = paste("PACF after Differencing -", mode_en(moda))))
+  cat("\nEACF after differencing -", mode_en(moda), "\n")
+  TSA::eacf(as.numeric(z))
+}
+
+stationarity_after_diff <- bind_rows(stationarity_after_diff)
+stationarity_after_diff
+```
+
+Hasil akhir tahap ini adalah transformasi Box-Cox untuk menstabilkan
+ragam, kemudian pembedaan non-musiman dan/atau musiman untuk mencapai
+stasioneritas dalam rataan. Orde differencing dipilih seminimal mungkin
+berdasarkan ADF dan KPSS. Jika kedua uji belum memberikan kesimpulan
+yang konsisten, hasil plot dan ACF tetap harus diperiksa; differencing
+tidak boleh ditambah secara mekanis karena dapat menyebabkan
+over-differencing.
+
+```{r}
+# Daftar moda dan lag yang digunakan
+moda_plot <- c("Pintu Udara", "Pintu Laut", "Pintu Darat", "Total")
+lag_selected <- c(12, 24, 36, 48)
+
+for (moda in moda_plot) {
+  
+  # Mengambil data berdasarkan moda
+  x <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(y_transform)
+  
+  # Differencing pertama (d = 1)
+  x_diff <- diff(x, differences = 1)
+  
+  # Menghitung ACF dan PACF
+  acf_obj <- stats::acf(x_diff, lag.max = 48, plot = FALSE)
+  pacf_obj <- stats::pacf(x_diff, lag.max = 48, plot = FALSE)
+  
+  # Mengambil nilai ACF dan PACF pada lag terpilih
+  acf_values <- as.numeric(drop(acf_obj$acf))[lag_selected + 1]
+  pacf_values <- as.numeric(drop(pacf_obj$acf))[lag_selected]
+  
+  # Plot ACF
+  barplot(
+    acf_values,
+    names.arg = lag_selected,
+    main = paste("ACF after d = 1 -", mode_en(moda)),
+    xlab = "Lag",
+    ylab = "ACF",
+    col = "gray",
+    border = "black",
+    ylim = range(c(0, acf_values), finite = TRUE) +
+      c(-0.05, 0.05)
+  )
+  abline(h = 0, lty = 2)
+  
+  # Plot PACF
+  barplot(
+    pacf_values,
+    names.arg = lag_selected,
+    main = paste("PACF after d = 1 -", mode_en(moda)),
+    xlab = "Lag",
+    ylab = "PACF",
+    col = "gray",
+    border = "black",
+    ylim = range(c(0, pacf_values), finite = TRUE) +
+      c(-0.05, 0.05)
+  )
+  abline(h = 0, lty = 2)
+}
+```
+
+## Pemeriksaan Seasonal Differencing (d = 1, D = 1)
+
+Uji ADF dan KPSS hanya memeriksa akar unit non-musiman, sehingga
+lolosnya (d = 1, D = 0) belum membuktikan bahwa pembedaan musiman tidak
+diperlukan. Bagian ini membandingkan empat kombinasi pembedaan, yaitu
+(0, 0), (0, 1), (1, 0), dan (1, 1), menggunakan ADF, KPSS, simpangan
+baku deret hasil pembedaan, ACF pada lag musiman 12, 24, dan 36, serta
+uji akar unit musiman OCSB. Tanda over-differencing yang diperiksa
+adalah (1) simpangan baku yang naik setelah pembedaan tambahan dan (2)
+ACF lag 12 yang menjadi negatif kuat.
+
+```{r}
+# Deret hasil pembedaan untuk kombinasi (d, D) tertentu.
+apply_differencing <- function(x, d, D, period = 12) {
+  z <- as.numeric(x)
+  if (d > 0) z <- diff(z, differences = d)
+  if (D > 0) z <- diff(z, lag = period, differences = D)
+  z
+}
+
+diff_combinations <- tibble::tibble(
+  d = c(0L, 0L, 1L, 1L),
+  D = c(0L, 1L, 0L, 1L)
+)
+
+seasonal_diff_check <- purrr::map_dfr(moda_list, function(moda) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+
+  purrr::pmap_dfr(diff_combinations, function(d, D) {
+    z <- apply_differencing(x, d, D)
+    tests <- check_mean_stationarity(z)
+    acf_z <- as.numeric(stats::acf(z, lag.max = 36, plot = FALSE)$acf)
+
+    tibble::tibble(
+      Moda = moda,
+      d = d,
+      D = D,
+      N = length(z),
+      ADF_pvalue = tests$ADF_pvalue,
+      KPSS_pvalue = tests$KPSS_pvalue,
+      Stasioner_Keduanya = tests$Stasioner_Keduanya,
+      SD = stats::sd(z),
+      ACF_12 = acf_z[13],
+      ACF_24 = acf_z[25],
+      ACF_36 = acf_z[37]
+    )
+  })
+})
+
+seasonal_diff_check
+
+# Ringkasan tanda over-differencing: (1,1) dibandingkan dengan (1,0).
+overdiff_summary <- seasonal_diff_check %>%
+  filter(d == 1) %>%
+  dplyr::select(Moda, D, SD, ACF_12) %>%
+  tidyr::pivot_wider(
+    names_from = D,
+    values_from = c(SD, ACF_12),
+    names_glue = "{.value}_D{D}"
+  ) %>%
+  mutate(
+    Kenaikan_SD_persen = 100 * (SD_D1 - SD_D0) / SD_D0,
+    Tanda_Over_Differencing = SD_D1 > SD_D0 & ACF_12_D1 < -0.2
+  ) %>%
+  arrange(match(Moda, moda_list))
+
+overdiff_summary
+```
+
+```{r}
+# Uji akar unit musiman OCSB pada deret yang sudah dibedakan non-musiman.
+# Nilai 0 berarti pembedaan musiman tambahan tidak diperlukan.
+ocsb_check <- purrr::map_dfr(moda_list, function(moda) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  x_d1 <- ts(diff(x), frequency = 12)
+  tibble::tibble(
+    Moda = moda,
+    nsdiffs_OCSB = tryCatch(
+      forecast::nsdiffs(x_d1, test = "ocsb"),
+      error = function(e) NA_integer_
+    ),
+    nsdiffs_CH = tryCatch(
+      forecast::nsdiffs(x_d1, test = "ch"),
+      error = function(e) NA_integer_
+    )
+  )
+})
+
+ocsb_check
+```
+
+```{r}
+# ACF deret hasil pembedaan (1,0) dan (1,1) untuk setiap moda.
+acf_compare <- purrr::map_dfr(moda_list, function(moda) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  purrr::map_dfr(c(0L, 1L), function(D) {
+    z <- apply_differencing(x, d = 1, D = D)
+    acf_z <- stats::acf(z, lag.max = 48, plot = FALSE)
+    tibble::tibble(
+      Moda = moda,
+      Spec = paste0("(d = 1, D = ", D, ")"),
+      Lag = 1:48,
+      ACF = as.numeric(acf_z$acf)[-1],
+      Bound = 1.96 / sqrt(length(z))
+    )
+  })
+}) %>%
+  mutate(
+    Moda = factor(Moda, levels = moda_list),
+    Seasonal_Lag = Lag %% 12 == 0
+  )
+
+ggplot(acf_compare, aes(x = Lag, y = ACF, fill = Seasonal_Lag)) +
+  geom_col(width = 0.7) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_hline(aes(yintercept = Bound), linetype = "dashed", color = "grey50") +
+  geom_hline(aes(yintercept = -Bound), linetype = "dashed", color = "grey50") +
+  facet_grid(Moda ~ Spec, labeller = labeller(Moda = mode_labeller)) +
+  scale_x_continuous(breaks = c(12, 24, 36, 48)) +
+  scale_fill_manual(
+    values = c("FALSE" = "#2a6f97", "TRUE" = "#222222"),
+    labels = c("FALSE" = "Non-seasonal lag", "TRUE" = "Seasonal lag")
+  ) +
+  labs(
+    title = "ACF of Differenced Training Series: (d = 1, D = 0) vs (d = 1, D = 1)",
+    subtitle = "Dashed lines mark the ±1.96/√n bounds",
+    x = "Lag (months)", y = "ACF", fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+# Deret hasil pembedaan (1,0) dan (1,1) untuk melihat efek pembedaan
+# musiman terhadap guncangan COVID-19.
+diff_series_compare <- purrr::map_dfr(moda_list, function(moda) {
+  df_m <- train_data %>% filter(Moda == moda) %>% arrange(ds)
+  x <- df_m$y_transform
+  purrr::map_dfr(c(0L, 1L), function(D) {
+    z <- apply_differencing(x, d = 1, D = D)
+    tibble::tibble(
+      Moda = moda,
+      ds = tail(df_m$ds, length(z)),
+      Spec = paste0("(d = 1, D = ", D, ")"),
+      Value = z
+    )
+  })
+}) %>%
+  mutate(Moda = factor(Moda, levels = moda_list))
+
+ggplot(diff_series_compare, aes(x = ds, y = Value, color = Spec)) +
+  geom_line(linewidth = 0.5) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  scale_color_manual(values = c("(d = 1, D = 0)" = "#2a6f97",
+                                "(d = 1, D = 1)" = "#c8553d")) +
+  labs(
+    title = "Differenced Training Series: (d = 1, D = 0) vs (d = 1, D = 1)",
+    subtitle = "Seasonal differencing echoes the 2020 COVID-19 shock twelve months later",
+    x = "Period", y = "Differenced value", color = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Pembedaan musiman saja (d = 0, D = 1) tidak menghasilkan deret yang
+stasioner karena uji ADF masih gagal menolak akar unit. Kombinasi (d =
+1, D = 1) memang lolos uji ADF dan KPSS, tetapi memperlihatkan tanda
+over-differencing pada keempat seri: simpangan baku deret justru naik
+dibandingkan (d = 1, D = 0), dan ACF pada lag 12 berubah menjadi negatif
+kuat (sekitar -0,3 sampai -0,38). Pembedaan musiman juga memantulkan
+guncangan COVID-19 tahun 2020 menjadi lonjakan semu dua belas bulan
+kemudian. Oleh karena itu, orde yang digunakan tetap (d = 1, D = 0), dan
+pola musiman ditangani oleh komponen AR/MA musiman pada SARIMA. Catatan
+untuk Pintu Laut: ACF pada (d = 1, D = 0) turun lambat pada lag 12, 24,
+dan 36, sehingga persistensi musimannya kuat dan ditangani oleh
+koefisien AR musiman yang mendekati satu. Hasil uji OCSB dan CH di atas
+digunakan sebagai konfirmasi formal; jika salah satunya bernilai 1 untuk
+suatu moda, kesimpulan untuk moda tersebut perlu ditinjau kembali.
+
+# Structural Break
+
+## Detrending dan Deseasonalizing
+
+```{r}
+# Detrending dan deseasonalizing pada data training
+train_residual <- train_data %>%
+  group_by(Moda) %>%
+  arrange(ds, .by_group = TRUE) %>%
+  mutate(
+    month = month(ds),
+    t = row_number()
+  ) %>%
+  group_modify(~ {
+    model <- lm(y_transform ~ t + factor(month), data = .x)
+    
+    .x$residual <- residuals(model)
+    .x$fitted <- fitted(model)
+    
+    .x
+  }) %>%
+  ungroup()
+```
+
+```{r}
+# Ringkasan model berdasarkan moda
+model_detrending <- train_residual %>%
+  group_by(Moda) %>%
+  group_modify(~ {
+    model <- lm(y_transform ~ t + factor(month), data = .x)
+    
+    tibble(
+      R_squared = summary(model)$r.squared,
+      Adj_R_squared = summary(model)$adj.r.squared,
+      sigma = summary(model)$sigma
+    )
+  }) %>%
+  ungroup()
+
+model_detrending
+```
+
+```{r}
+ggplot(train_residual, aes(x = ds, y = residual)) +
+  geom_line(color = "steelblue", linewidth = 0.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  facet_wrap(~Moda, scales = "free_y", labeller = mode_labeller) +
+  labs(
+    title = "Residuals after Detrending and Deseasonalizing",
+    x = "Period",
+    y = "Residual"
+  ) +
+  theme_minimal()
+```
+
+## Uji Residual
+
+### ACF
+
+```{r}
+for (moda in unique(train_residual$Moda)) {
+  x <- train_residual %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(residual)
+  
+  print(
+    ggAcf(x, lag.max = 36) +
+      labs(title = paste("ACF of Residuals -", mode_en(moda)))
+  )
+}
+```
+
+Residual memiliki autokorelasi.
+
+### Ljung-Box Test
+
+```{r}
+ljung_box_results <- train_residual %>%
+  group_by(Moda) %>%
+  group_modify(~ {
+    x <- .x$residual
+    
+    test <- Box.test(
+      x,
+      lag = 24,
+      type = "Ljung-Box"
+    )
+    
+    tibble(
+      Q_Statistic = as.numeric(test$statistic),
+      DF = as.numeric(test$parameter),
+      P_Value = format.pval(
+        test$p.value,
+        digits = 20,
+        eps = 0
+      )
+    )
+  }) %>%
+  ungroup()
+
+ljung_box_results
+```
+
+Tolak $H_0$. Residual terdapat autokorelasi.
+
+### Uji Homogenitas
+
+```{r}
+variance_results <- train_residual %>%
+  group_by(Moda) %>%
+  group_modify(~ {
+    test <- Box.test(
+      .x$residual^2,
+      lag = 24,
+      type = "Ljung-Box"
+    )
+    
+    tibble(
+      Q_Statistic = as.numeric(test$statistic),
+      P_Value_Num = as.numeric(test$p.value),
+      P_Value_Fmt = sprintf("%.15f", test$p.value) 
+    )
+  }) %>%
+  ungroup()
+
+variance_results
+```
+
+Tolak $H_0$. Data tidak homogen.
+
+Karena data terdapat autokorelasi dan tidak homogen, maka digunakan
+robust structural break.
+
+## Robust Structural Break Detection
+
+### WCM dengan GSA
+
+```{r}
+breakfast_results <- list()
+
+for (moda in unique(train_residual$Moda)) {
+  
+  x <- train_residual %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(residual)
+  
+  breakfast_results[[moda]] <- breakfast::breakfast(
+    x = x,
+    type = "const",
+    solution.path = "wcm",
+    model.selection = "gsa"
+  )
+}
+```
+
+### Ekstrak
+
+```{r}
+break_summary <- lapply(names(breakfast_results), function(moda) {
+  
+  model <- breakfast_results[[moda]]$cptmodel.list[[1]]
+  
+  tibble(
+    Moda = moda,
+    Jumlah_Break = model$no.of.cpt,
+    Indeks_Break = paste(model$cpts, collapse = ", ")
+  )
+  
+}) %>%
+  bind_rows()
+
+break_summary
+```
+
+### Konversi Indeks Menjadi Tanggal
+
+```{r}
+break_dates <- lapply(names(breakfast_results), function(moda) {
+  
+  model <- breakfast_results[[moda]]$cptmodel.list[[1]]
+  
+  dates <- train_residual %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(ds)
+  
+  tibble(
+    Moda = moda,
+    Indeks_Break = model$cpts,
+    Tanggal_Break = dates[model$cpts + 1]
+  )
+  
+}) %>%
+  bind_rows()
+
+break_dates
+```
+
+### Pembentukan Dummy Structural Break
+
+Tanggal structural break yang terdeteksi dari residual data training
+kemudian dikonversi menjadi indikator rezim. Setiap dummy bernilai 1
+mulai dari tanggal breakpoint ke-k dan seterusnya. Penentuan breakpoint
+hanya menggunakan data training sehingga tidak memanfaatkan informasi
+periode testing.
+
+```{r}
+# Banyak breakpoint maksimum antar moda untuk menyamakan dimensi fitur.
+max_breaks <- max(break_dates %>% count(Moda) %>% pull(n), 0)
+break_feature_names <- if (max_breaks > 0) {
+  paste0("D_Break_", seq_len(max_breaks))
+} else {
+  character(0)
+}
+
+# Membentuk indikator rezim pada seluruh periode observasi.
+for (k in seq_len(max_breaks)) {
+  nama_fitur <- paste0("D_Break_", k)
+  data[[nama_fitur]] <- as.integer(mapply(function(moda, tanggal) {
+    tanggal_break <- break_dates %>%
+      filter(Moda == moda) %>%
+      arrange(Tanggal_Break) %>%
+      pull(Tanggal_Break)
+    if (length(tanggal_break) < k || is.na(tanggal_break[k])) {
+      return(0L)
+    }
+    as.integer(tanggal >= tanggal_break[k])
+  }, data$Moda, data$ds))
+}
+
+break_features_data <- data %>%
+  dplyr::select(ds, Moda, dplyr::all_of(break_feature_names))
+
+break_feature_names
+```
+
+```{r}
+segment_results <- lapply(names(breakfast_results), function(moda) {
+  
+  model <- breakfast_results[[moda]]$cptmodel.list[[1]]
+  
+  temp <- train_residual %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+  
+  break_points <- c(0, model$cpts, nrow(temp))
+  
+  tibble(
+    Moda = moda,
+    Segmen = seq_len(length(break_points) - 1),
+    Periode_Awal = temp$ds[head(break_points, -1) + 1],
+    Periode_Akhir = temp$ds[tail(break_points, -1)],
+    Mean_Residual = sapply(seq_len(length(break_points) - 1), function(i) {
+      mean(temp$residual[
+        (break_points[i] + 1):break_points[i + 1]
+      ])
+    })
+  )
+  
+}) %>%
+  bind_rows()
+
+segment_results
+```
+
+```{r}
+break_plot_data <- train_residual %>%
+  left_join(
+    segment_results %>%
+      dplyr::select(Moda, Segmen, Periode_Awal, Periode_Akhir, Mean_Residual),
+    by = "Moda",
+    relationship = "many-to-many"
+  ) %>%
+  filter(ds >= Periode_Awal, ds <= Periode_Akhir)
+
+ggplot(train_residual, aes(x = ds, y = residual)) +
+  geom_line(color = "grey50", linewidth = 0.5) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_step(
+    data = break_plot_data,
+    aes(x = ds, y = Mean_Residual, group = interaction(Moda, Segmen)),
+    color = "red",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    data = break_dates,
+    aes(xintercept = as.numeric(Tanggal_Break)),
+    color = "blue",
+    linetype = "dashed",
+    alpha = 0.7
+  ) +
+  facet_wrap(~Moda, scales = "free_y", labeller = mode_labeller) +
+  labs(
+    title = "Structural Break Detection using WCM.gSa",
+    subtitle = "Training residuals with segment means",
+    x = "Period",
+    y = "Residual"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+ggplot(data, aes(x = ds, y = y)) +
+  geom_rect(
+    data = data.frame(
+      xmin = as.Date("2023-01-01"),
+      xmax = as.Date("2026-10-01"),
+      ymin = -Inf,
+      ymax = Inf
+    ),
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE,
+    fill = "grey70",
+    alpha = 0.3
+  ) +
+  geom_line(color = "steelblue", linewidth = 0.6) +
+  geom_vline(
+    data = break_dates,
+    aes(xintercept = as.numeric(Tanggal_Break)),
+    color = "red",
+    linetype = "dashed",
+    linewidth = 0.7
+  ) +
+  facet_wrap(~Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  labs(
+    title = "Structural Breaks in International Tourist Arrivals",
+    subtitle = "Breakpoints detected on training residuals using WCM.gSa",
+    x = "Period",
+    y = "Arrivals",
+    caption = "Red dashed lines: structural breaks | Grey area: testing period"
+  ) +
+  theme_minimal()
+```
+
+## *Robustness Check*
+
+### Kuadtratik
+
+```{r}
+# Detrending dan deseasonalizing kuadratik
+train_residual_quad <- train_data %>%
+  group_by(Moda) %>%
+  arrange(ds, .by_group = TRUE) %>%
+  mutate(
+    log_y = log(y),
+    month = month(ds),
+    t = row_number(),
+    t_center = t - mean(t)
+  ) %>%
+  group_modify(~ {
+    model <- lm(
+      log_y ~ t_center + I(t_center^2) + factor(month),
+      data = .x
+    )
+    
+    .x$residual_quad <- residuals(model)
+    
+    .x
+  }) %>%
+  ungroup()
+```
+
+```{r}
+breakfast_results_quad <- list()
+
+for (moda in unique(train_residual_quad$Moda)) {
+  
+  x <- train_residual_quad %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(residual_quad)
+  
+  breakfast_results_quad[[moda]] <- breakfast::breakfast(
+    x = x,
+    type = "const",
+    solution.path = "wcm",
+    model.selection = "gsa"
+  )
+}
+```
+
+### Ekstrak Tanggal
+
+```{r}
+break_dates_quad <- lapply(
+  names(breakfast_results_quad),
+  function(moda) {
+    
+    model <- breakfast_results_quad[[moda]]$cptmodel.list[[1]]
+    
+    dates <- train_residual_quad %>%
+      filter(Moda == moda) %>%
+      arrange(ds) %>%
+      pull(ds)
+    
+    tibble(
+      Moda = moda,
+      Indeks_Break = model$cpts,
+      Tanggal_Break = dates[model$cpts + 1]
+    )
+  }
+) %>%
+  bind_rows()
+
+break_dates_quad
+```
+
+## Perbandingan
+
+```{r}
+break_comparison <- bind_rows(
+  break_dates %>%
+    transmute(
+      Moda,
+      Tanggal_Break,
+      Metode = "Linear"
+    ),
+  break_dates_quad %>%
+    transmute(
+      Moda,
+      Tanggal_Break,
+      Metode = "Kuadratik"
+    )
+) %>%
+  arrange(Moda, Tanggal_Break)
+
+break_comparison
+```
+
+```{r}
+stability_results <- lapply(
+  unique(break_comparison$Moda),
+  function(moda) {
+    
+    linear_dates <- break_dates %>%
+      filter(Moda == moda) %>%
+      pull(Tanggal_Break)
+    
+    quad_dates <- break_dates_quad %>%
+      filter(Moda == moda) %>%
+      pull(Tanggal_Break)
+    
+    matched <- 0
+    
+    if (length(linear_dates) > 0 && length(quad_dates) > 0) {
+      
+      distance <- abs(
+        outer(
+          as.numeric(linear_dates),
+          as.numeric(quad_dates),
+          "-"
+        )
+      )
+      
+      while (any(distance <= 92)) {
+        pos <- which(distance == min(distance), arr.ind = TRUE)[1, ]
+        
+        matched <- matched + 1
+        
+        distance[pos[1], ] <- Inf
+        distance[, pos[2]] <- Inf
+      }
+    }
+    
+    tibble(
+      Moda = moda,
+      Break_Linear = length(linear_dates),
+      Break_Kuadratik = length(quad_dates),
+      Break_Matched = matched,
+      Stabilitas_Linear = round(
+        matched / length(linear_dates) * 100, 2
+      ),
+      Stabilitas_Kuadratik = round(
+        matched / length(quad_dates) * 100, 2
+      )
+    )
+  }
+) %>%
+  bind_rows()
+
+stability_results
+```
+
+## Diagnostik Residual
+
+```{r}
+segmented_residual <- map_dfr(names(breakfast_results), function(moda) {
+  
+  temp <- train_residual %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+  
+  model <- breakfast_results[[moda]]$cptmodel.list[[1]]
+  
+  break_points <- c(0, model$cpts, nrow(temp))
+  
+  map_dfr(seq_len(length(break_points) - 1), function(i) {
+    
+    idx <- (break_points[i] + 1):break_points[i + 1]
+    
+    temp[idx, ] %>%
+      mutate(
+        Segmen = i,
+        Mean_Segmen = mean(residual),
+        Residual_Segmen = residual - mean(residual)
+      )
+  })
+})
+```
+
+### Ljung-Box Test
+
+```{r}
+ljung_segment <- segmented_residual %>%
+  group_by(Moda, Segmen) %>%
+  group_modify(~ {
+    
+    x <- .x$Residual_Segmen
+    n <- length(x)
+    
+    lag_test <- min(6, floor(n / 5))
+    
+    test <- Box.test(
+      x,
+      lag = lag_test,
+      type = "Ljung-Box"
+    )
+    
+    tibble(
+      N = n,
+      Lag = lag_test,
+      Q_Statistic = as.numeric(test$statistic),
+      P_Value = test$p.value
+    )
+  }) %>%
+  ungroup()
+
+ljung_segment
+```
+
+### Ljung-Box Test pada Residual Kuadrat
+
+```{r}
+variance_segment <- segmented_residual %>%
+  group_by(Moda, Segmen) %>%
+  group_modify(~ {
+    
+    x <- .x$Residual_Segmen
+    n <- length(x)
+    
+    lag_test <- min(6, floor(n / 5))
+    
+    test <- Box.test(
+      x^2,
+      lag = lag_test,
+      type = "Ljung-Box"
+    )
+    
+    tibble(
+      N = n,
+      Lag = lag_test,
+      Q_Statistic = as.numeric(test$statistic),
+      P_Value = test$p.value
+    )
+  }) %>%
+  ungroup()
+
+variance_segment
+```
+
+# Pemodelan SARIMA
+
+## Identifikasi Orde Model
+
+ACF dan PACF dari deret yang telah stasioner digunakan untuk
+mengidentifikasi kandidat orde non-musiman (p dan q) serta musiman (P
+dan Q). Untuk komponen musiman, perhatian diberikan pada lag 12, 24, 36,
+dan seterusnya. EACF digunakan sebagai alat bantu, bukan sebagai
+satu-satunya dasar pemilihan model.
+
+```{r}
+# Ringkasan pola ACF/PACF dan EACF untuk setiap moda.
+for (moda in moda_list) {
+  z <- stationary_series[[moda]]
+  print(ggAcf(z, lag.max = 48) +
+          labs(title = paste("ACF for SARIMA Identification -", mode_en(moda))))
+  print(ggPacf(z, lag.max = 48) +
+          labs(title = paste("PACF for SARIMA Identification -", mode_en(moda))))
+  cat("\nEACF -", moda, "\n")
+  TSA::eacf(as.numeric(z))
+}
+```
+
+## Pendugaan Parameter dan Seleksi Kandidat
+
+Kandidat dibangun menggunakan orde differencing (d, D) yang telah
+diperoleh pada tahap stasioneritas untuk masing-masing moda. Orde
+non-musiman dan musiman AR/MA kemudian dibandingkan berdasarkan AIC,
+AICc, BIC, signifikansi parameter, dan prinsip parsimoni.
+
+```{r}
+# Grid kandidat yang relatif parsimonious. d dan D mengikuti hasil
+# pengujian stasioneritas masing-masing seri.
+grid_arima <- expand.grid(
+  p = 0:2, q = 0:2, P = 0:1, Q = 0:1
+) %>%
+  dplyr::filter(p + q <= 3, P + Q <= 2) %>%
+  dplyr::distinct()
+
+fit_sarima_spec <- function(x, p, q, P, Q, d, D) {
+  forecast::Arima(
+    x,
+    order = c(p, d, q),
+    seasonal = list(order = c(P, D, Q), period = 12),
+    method = "ML"
+  )
+}
+
+fit_candidates <- list()
+for (moda in moda_list) {
+  x <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  d <- unname(d_by_moda[moda])
+  D <- unname(D_by_moda[moda])
+
+  for (i in seq_len(nrow(grid_arima))) {
+    sp <- grid_arima[i, ]
+    fitted <- tryCatch(
+      fit_sarima_spec(x, sp$p, sp$q, sp$P, sp$Q, d, D),
+      error = function(e) NULL
+    )
+    if (!is.null(fitted)) {
+      fit_candidates[[length(fit_candidates) + 1]] <- list(
+        Moda = moda, p = sp$p, d = d, q = sp$q,
+        P = sp$P, D = D, Q = sp$Q, model = fitted
+      )
+    }
+  }
+}
+
+candidate_results <- purrr::map_dfr(fit_candidates, function(x) {
+  tibble(
+    Moda = x$Moda,
+    Model = sprintf("SARIMA(%d,%d,%d)(%d,%d,%d)[12]",
+                    x$p, x$d, x$q, x$P, x$D, x$Q),
+    p = x$p, d = x$d, q = x$q, P = x$P, D = x$D, Q = x$Q,
+    AIC = AIC(x$model), AICc = x$model$aicc, BIC = BIC(x$model),
+    RMSE_Training = accuracy(x$model)[1, "RMSE"],
+    MAE_Training = accuracy(x$model)[1, "MAE"]
+  )
+}) %>% arrange(Moda, AICc)
+
+candidate_results
+```
+
+```{r}
+# Model dengan AICc terkecil menjadi kandidat awal tiap moda.
+selected_by_aicc <- candidate_results %>%
+  group_by(Moda) %>%
+  slice_min(AICc, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+selected_by_aicc
+
+# Ambil objek model berdasarkan spesifikasi terpilih.
+get_selected_model <- function(moda) {
+  row <- selected_by_aicc %>% filter(Moda == !!moda)
+  idx <- which(vapply(fit_candidates, function(x) {
+    identical(x$Moda, moda) && x$p == row$p && x$d == row$d &&
+      x$q == row$q && x$P == row$P && x$D == row$D && x$Q == row$Q
+  }, logical(1)))
+  fit_candidates[[idx[1]]]$model
+}
+
+selected_models <- setNames(lapply(moda_list, get_selected_model), moda_list)
+```
+
+```{r}
+# Pintu Darat
+train_darat.ts <- ts(
+  train_data %>%
+    dplyr::filter(Moda == "Pintu Darat") %>%
+    dplyr::arrange(ds) %>%
+    dplyr::pull(y_transform),
+  start = c(2008, 1),
+  frequency = 12
+)
+
+# Pintu Laut
+train_laut.ts <- ts(
+  train_data %>%
+    dplyr::filter(Moda == "Pintu Laut") %>%
+    dplyr::arrange(ds) %>%
+    dplyr::pull(y_transform),
+  start = c(2008, 1),
+  frequency = 12
+)
+
+# Pintu Udara
+train_udara.ts <- ts(
+  train_data %>%
+    dplyr::filter(Moda == "Pintu Udara") %>%
+    dplyr::arrange(ds) %>%
+    dplyr::pull(y_transform),
+  start = c(2008, 1),
+  frequency = 12
+)
+
+# Total
+train_total.ts <- ts(
+  train_data %>%
+    dplyr::filter(Moda == "Total") %>%
+    dplyr::arrange(ds) %>%
+    dplyr::pull(y_transform),
+  start = c(2008, 1),
+  frequency = 12
+)
+
+# Estimasi 4 model SARIMA
+model_darat <- forecast::Arima(
+  train_darat.ts,
+  order = c(0, 1, 1),
+  seasonal = list(order = c(1, 0, 1), period = 12),
+  method = "ML"
+)
+
+model_laut <- forecast::Arima(
+  train_laut.ts,
+  order = c(1, 1, 2),
+  seasonal = list(order = c(1, 0, 1), period = 12),
+  method = "ML"
+)
+
+model_udara <- forecast::Arima(
+  train_udara.ts,
+  order = c(1, 1, 0),
+  seasonal = list(order = c(1, 0, 0), period = 12),
+  method = "ML"
+)
+
+model_total <- forecast::Arima(
+  train_total.ts,
+  order = c(1, 1, 1),
+  seasonal = list(order = c(1, 0, 1), period = 12),
+  method = "ML"
+)
+```
+
+```{r}
+summary(model_darat)
+summary(model_laut)
+summary(model_udara)
+summary(model_total)
+```
+
+```{r}
+# Pintu Darat
+lmtest::coeftest(model_darat)
+
+# Pintu Laut
+lmtest::coeftest(model_laut)
+
+# Pintu Udara
+lmtest::coeftest(model_udara)
+
+# Total
+lmtest::coeftest(model_total)
+```
+
+## Diagnostik Model
+
+Diagnostik dilakukan terhadap residual model terpilih melalui plot
+residual, ACF/PACF, uji Ljung-Box, pemeriksaan ragam residual, uji
+normalitas, dan uji rata-rata residual. Normalitas bukan syarat utama
+ketakbiasan ramalan, tetapi tetap dilaporkan sebagai diagnostik
+pendukung.
+
+```{r}
+residual_diagnostics <- purrr::map_dfr(moda_list, function(moda) {
+  e <- na.omit(residuals(selected_models[[moda]]))
+  lag_lb <- min(24, floor(length(e) / 5))
+  lb <- Box.test(e, lag = lag_lb, type = "Ljung-Box")
+  lb_sq <- Box.test(e^2, lag = lag_lb, type = "Ljung-Box")
+  shapiro <- if (length(e) >= 3 && length(e) <= 5000) {
+    shapiro.test(e)$p.value
+  } else NA_real_
+  mean_test <- t.test(e, mu = 0)
+  tibble(
+    Moda = moda, N = length(e), Lag = lag_lb,
+    Ljung_Box_p = lb$p.value,
+    Ljung_Box_Squared_p = lb_sq$p.value,
+    Shapiro_p = shapiro,
+    Mean_Residual = mean(e),
+    Mean_t_test_p = mean_test$p.value
+  )
+})
+
+residual_diagnostics
+```
+
+### ARCH-LM pada Residual SARIMA Baseline
+
+```{r}
+arch_diagnostics_baseline <- purrr::map_dfr(moda_list, function(moda) {
+  e <- as.numeric(na.omit(residuals(selected_models[[moda]])))
+  lag_arch <- min(12, floor(length(e) / 5))
+  arch_test <- FinTS::ArchTest(e, lags = lag_arch)
+
+  tibble(
+    Moda = moda,
+    N = length(e),
+    Lag = lag_arch,
+    ARCH_LM_Statistic = as.numeric(arch_test$statistic),
+    ARCH_LM_pvalue = arch_test$p.value
+  )
+})
+
+arch_diagnostics_baseline
+```
+
+Catatan: diagnostik awal ini menggunakan `selected_models`, yaitu model
+SARIMA dengan AICc terkecil untuk setiap moda. Spesifikasi yang sama
+menjadi dasar SARIMA baseline (SARIMA-AICc), SARIMA (dengan variabel
+intervensi), dan SARIMA-GARCH. Dengan demikian, perubahan hasil
+diagnostik antartahap dapat dievaluasi tanpa mencampurkan perbedaan orde
+SARIMA akibat kriteria seleksi yang berbeda.
+
+```{r}
+for (moda in moda_list) {
+  e <- na.omit(residuals(selected_models[[moda]]))
+  print(autoplot(ts(e)) +
+          labs(title = paste("SARIMA Residuals -", mode_en(moda)),
+               x = "Time", y = "Residual") + theme_minimal())
+  print(ggAcf(e, lag.max = 36) +
+          labs(title = paste("ACF of SARIMA Residuals -", mode_en(moda))))
+  print(ggPacf(e, lag.max = 36) +
+          labs(title = paste("PACF of SARIMA Residuals -", mode_en(moda))))
+}
+```
+
+## Overfitting
+
+Overfitting diperiksa dengan menaikkan seluruh orde AR/MA non-musiman
+dan musiman dari model terpilih sebanyak satu. Perbandingan menggunakan
+AICc, sama dengan kriteria seleksi model. Model yang lebih kompleks
+hanya dipertahankan apabila AICc-nya lebih kecil; jika tidak, model yang
+lebih sederhana diprioritaskan. Estimasi model overfit memakai beberapa
+percobaan (nilai awal dari model terpilih dan metode optimasi berbeda),
+seluruhnya dengan likelihood eksak, agar kegagalan konvergensi tidak
+membuat model overfit tampak lebih buruk dari seharusnya.
+
+```{r}
+format_sarima <- function(p, d, q, P, D, Q) {
+  sprintf("SARIMA(%d,%d,%d)(%d,%d,%d)[12]", p, d, q, P, D, Q)
+}
+
+# Nilai awal dari koefisien model terpilih; parameter baru diisi 0.
+make_init <- function(base, p, q, P, Q, intercept = FALSE) {
+  nm <- c(if (p > 0) paste0("ar", seq_len(p)),
+          if (q > 0) paste0("ma", seq_len(q)),
+          if (P > 0) paste0("sar", seq_len(P)),
+          if (Q > 0) paste0("sma", seq_len(Q)))
+  init <- setNames(rep(0, length(nm)), nm)
+  if (intercept) init <- c(init, intercept = NA_real_)
+  b <- stats::coef(base)
+  common <- intersect(names(init), names(b))
+  init[common] <- b[common]
+  init
+}
+
+# Beberapa percobaan estimasi; dipilih fit dengan AICc terkecil.
+fit_overfit_robust <- function(x, order, seas, init) {
+  attempts <- list(
+    list(method = "ML"),
+    list(method = "ML", init = init),
+    list(method = "CSS-ML"),
+    list(method = "ML", optim.method = "Nelder-Mead",
+         optim.control = list(maxit = 5000)),
+    list(method = "ML", init = init, transform.pars = FALSE)
+  )
+  best <- NULL
+  for (a in attempts) {
+    fit <- tryCatch(
+      suppressWarnings(do.call(forecast::Arima, c(
+        list(y = x, order = order,
+             seasonal = list(order = seas, period = 12)), a
+      ))),
+      error = function(e) NULL
+    )
+    if (!is.null(fit) && is.finite(fit$aicc) &&
+        (is.null(best) || fit$aicc < best$aicc)) {
+      best <- fit
+    }
+  }
+  best
+}
+
+overfit_results <- purrr::map_dfr(moda_list, function(moda) {
+  row  <- selected_by_aicc %>% filter(Moda == !!moda)
+  x    <- train_data %>% filter(Moda == moda) %>% arrange(ds) %>% pull(y_transform)
+  base <- selected_models[[moda]]
+
+  p_o <- min(row$p + 1, 3); q_o <- min(row$q + 1, 3)
+  P_o <- min(row$P + 1, 2); Q_o <- min(row$Q + 1, 2)
+
+  overfit <- fit_overfit_robust(
+    x, c(p_o, row$d, q_o), c(P_o, row$D, Q_o),
+    init = make_init(base, p_o, q_o, P_o, Q_o,
+                     intercept = (row$d + row$D == 0))
+  )
+  aicc_over <- if (is.null(overfit)) NA_real_ else overfit$aicc
+
+  tibble(
+    Moda          = moda,
+    Model_Awal    = format_sarima(row$p, row$d, row$q, row$P, row$D, row$Q),
+    AICc_Awal     = base$aicc,
+    Model_Overfit = format_sarima(p_o, row$d, q_o, P_o, row$D, Q_o),
+    AICc_Overfit  = aicc_over,
+    Delta_AICc    = aicc_over - base$aicc,
+    Kesimpulan    = dplyr::case_when(
+      is.na(aicc_over) ~ "Model overfit gagal diestimasi",
+      aicc_over > base$aicc ~ "Pertahankan model lebih sederhana",
+      TRUE ~ "Periksa diagnostik dan signifikansi model kompleks"
+    )
+  )
+})
+
+# Dicetak dengan presisi penuh agar nilai AICc dapat dikutip langsung.
+print(as.data.frame(overfit_results), digits = 7)
+```
+
+### Alias model untuk kompatibilitas bagian analisis berikutnya.
+
+```{r}
+model_darat_final <- selected_models[["Pintu Darat"]]
+model_laut_final  <- selected_models[["Pintu Laut"]]
+model_udara_final <- selected_models[["Pintu Udara"]]
+model_total_final <- selected_models[["Total"]]
+```
+
+## Evaluasi SARIMA: Rolling One-Step-Ahead
+
+Pada evaluasi ini, spesifikasi dan koefisien model ditetapkan pada awal
+periode evaluasi. Informasi aktual diperbarui setiap bulan untuk
+menghasilkan ramalan satu langkah ke depan. Dengan demikian, evaluasi
+merepresentasikan penggunaan operasional ketika data bulan sebelumnya
+sudah tersedia.
+
+### Estimasi akhir dan evaluasi testing SARIMA berdasarkan AICc
+
+Model baseline menggunakan spesifikasi dengan AICc terkecil
+(`selected_by_aicc`) untuk setiap moda. Model yang sama digunakan
+sebagai dasar pada tahap intervensi dan GARCH. Model diestimasi pada
+seluruh data training sampai Desember 2022. Selama testing Januari
+2023–September 2026, koefisien model dipertahankan, sedangkan riwayat
+aktual diperbarui setiap bulan untuk menghasilkan ramalan
+one-step-ahead.
+
+```{r}
+# Rolling one-step-ahead: parameter model tetap, riwayat aktual diperbarui
+# setelah setiap prediksi dibuat.
+predict_rolling_fixed_sarima <- function(z, initial_model, start_index) {
+  history <- z[seq_len(start_index - 1)]
+  output <- numeric(length(z) - start_index + 1)
+
+  for (j in seq_along(output)) {
+    updated_model <- forecast::Arima(history, model = initial_model)
+    output[j] <- as.numeric(
+      forecast::forecast(updated_model, h = 1)$mean[1]
+    )
+    history <- c(history, z[start_index + j - 1])
+  }
+
+  output
+}
+
+tanggal_test <- seq.Date(
+  as.Date("2023-01-01"),
+  as.Date("2026-09-01"),
+  by = "month"
+)
+
+prediksi_sarima_rolling <- list()
+model_sarima_rolling <- list()
+
+for (moda in moda_list) {
+  # Spesifikasi dipastikan berasal dari seleksi AICc.
+  sp <- selected_by_aicc %>% filter(Moda == !!moda)
+  if (nrow(sp) != 1) {
+    stop("Spesifikasi SARIMA AICc tidak unik/tidak ditemukan untuk: ", moda)
+  }
+
+  z_train <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(y_transform)
+
+  y_test_moda <- test_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(y)
+
+  # Transformasi pada seluruh seri harus identik dengan transformasi training.
+  z_full <- data %>%
+    filter(Moda == moda) %>%
+    arrange(ds) %>%
+    pull(y_transform)
+  if (moda == "Pintu Darat") z_full <- log(z_full)
+
+  # Gunakan objek hasil fitting kandidat AICc yang sama dengan diagnostik awal.
+  model_final <- selected_models[[moda]]
+
+  pred_z <- predict_rolling_fixed_sarima(
+    z_full,
+    model_final,
+    start_index = length(z_train) + 1
+  )
+
+  pred_y <- inv_log_transform_moda(pred_z, moda)
+  if (any(!is.finite(pred_y))) {
+    stop("Inverse transform menghasilkan nilai non-finite untuk ", moda)
+  }
+  pred_y <- pmax(0, pred_y)
+
+  test_m <- test_data %>% filter(Moda == moda) %>% arrange(ds)
+  if (length(pred_y) != nrow(test_m)) {
+    stop("Panjang prediksi dan data testing berbeda untuk ", moda)
+  }
+
+  prediksi_sarima_rolling[[moda]] <- tibble(
+    ds = test_m$ds,
+    Moda = moda,
+    Actual = test_m$y,
+    Predicted = pred_y,
+    Model = "SARIMA-AICc"
+  )
+
+  model_sarima_rolling[[moda]] <- model_final
+}
+
+prediksi_sarima_rolling <- bind_rows(prediksi_sarima_rolling)
+```
+
+### Diagnostik residual SARIMA baseline terpilih berdasarkan AICc
+
+Diagnostik ini menggunakan model SARIMA baseline yang spesifikasinya
+dipilih berdasarkan AICc. Model tersebut menjadi baseline langsung untuk
+membandingkan perubahan diagnostik setelah penambahan intervensi dan
+setelah pemodelan GARCH.
+
+```{r}
+# Diagnostik baseline sama dengan diagnostik model awal karena keduanya
+# menggunakan objek selected_models hasil seleksi AICc yang identik.
+residual_diagnostics_sarima_aicc <- residual_diagnostics
+```
+
+# SARIMA-GARCH
+
+## Pembentukan Variabel Intervensi
+
+Intervensi dimasukkan ke persamaan rataan SARIMA sebagai variabel
+eksogen. Spesifikasi awal menggunakan dua indikator yang berkaitan
+dengan pandemi: (1) perubahan level sejak Maret 2020 dan (2) perubahan
+level sejak Maret 2022 sebagai penanda fase pembukaan kembali. Tanggal
+tersebut merupakan asumsi operasional yang harus disesuaikan apabila
+kronologi kebijakan atau hasil eksplorasi data mendukung tanggal lain.
+
+```{r}
+# Matriks intervensi dibangun dari tanggal, sehingga tersedia untuk
+# training dan seluruh periode testing tanpa menggunakan nilai aktual.
+make_intervention_xreg <- function(dates) {
+  dates <- as.Date(dates)
+  covid_start <- as.Date("2020-03-01")
+  reopening_start <- as.Date("2022-03-01")
+
+  xreg <- cbind(
+    COVID_step = as.integer(dates >= covid_start),
+    Reopening_step = as.integer(dates >= reopening_start)
+  )
+  storage.mode(xreg) <- "double"
+  xreg
+}
+```
+
+## Estimasi SARIMA dengan Intervention Analysis
+
+Model SARIMA dengan variabel intervensi diestimasi untuk setiap moda.
+Untuk menjaga perbandingan forecast tetap setara, orde SARIMA diambil
+dari `selected_by_aicc`, yaitu spesifikasi dengan AICc terkecil yang
+juga digunakan oleh SARIMA baseline. Dengan demikian, perbedaan kedua
+model pada tahap ini terletak pada penambahan variabel intervensi, bukan
+pada orde SARIMA. Koefisien intervensi mengukur perubahan level pada
+skala data yang telah ditransformasi. Evaluasi testing dilakukan secara
+rolling one-step-ahead: parameter model dipertahankan, sedangkan
+observasi aktual sebelumnya ditambahkan ke riwayat.
+
+```{r}
+# Orde SARIMA yang dipakai harus identik dengan SARIMA baseline rolling.
+# Kedua model mengambil spesifikasi dari objek seleksi yang sama.
+order_intervention_check <- selected_by_aicc %>%
+  dplyr::select(Moda, p, d, q, P, D, Q) %>%
+  dplyr::arrange(match(Moda, moda_list))
+
+order_intervention_check
+
+prediksi_sarima_intervention <- list()
+model_sarima_intervention <- list()
+intervention_coefficients <- list()
+residual_intervention <- list()
+
+for (moda in moda_list) {
+  train_m <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+
+  full_m <- data %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+
+  # Gunakan orde yang sama dengan SARIMA baseline hasil seleksi AICc.
+  sp <- selected_by_aicc %>% filter(Moda == !!moda)
+  if (nrow(sp) != 1) {
+    stop("Spesifikasi SARIMA terpilih tidak unik/tidak ditemukan untuk: ", moda)
+  }
+  z_train <- as.numeric(train_m$y_transform)
+
+  # Terapkan log tambahan hanya untuk Pintu Darat, konsisten dengan
+  # transformasi yang digunakan pada estimasi SARIMA sebelumnya.
+  z_full <- as.numeric(full_m$y_transform)
+  if (moda == "Pintu Darat") z_full <- log(z_full)
+
+  xreg_train <- make_intervention_xreg(train_m$ds)
+  xreg_full <- make_intervention_xreg(full_m$ds)
+
+  model_initial <- forecast::Arima(
+    z_train,
+    order = c(sp$p, sp$d, sp$q),
+    seasonal = list(order = c(sp$P, sp$D, sp$Q), period = 12),
+    xreg = xreg_train,
+    method = "ML"
+  )
+
+  idx_test <- which(full_m$ds >= as.Date("2023-01-01"))
+  if (length(idx_test) != nrow(test_data %>% filter(Moda == moda))) {
+    stop(paste("Jumlah periode testing tidak konsisten untuk", moda))
+  }
+
+  history <- z_train
+  xreg_history <- xreg_train
+  pred_z <- numeric(length(idx_test))
+
+  for (j in seq_along(idx_test)) {
+    idx <- idx_test[j]
+    updated_model <- forecast::Arima(
+      history,
+      model = model_initial,
+      xreg = xreg_history
+    )
+    pred_z[j] <- as.numeric(
+      forecast::forecast(
+        updated_model,
+        h = 1,
+        xreg = xreg_full[idx, , drop = FALSE]
+      )$mean[1]
+    )
+
+    # Aktual bulan t baru ditambahkan setelah prediksi bulan t dibuat.
+    history <- c(history, z_full[idx])
+    xreg_history <- rbind(xreg_history, xreg_full[idx, , drop = FALSE])
+  }
+
+  pred_y <- inv_log_transform_moda(pred_z, moda)
+  if (any(!is.finite(pred_y))) {
+    stop(paste("Inverse transform menghasilkan nilai non-finite untuk", moda))
+  }
+  pred_y <- pmax(0, pred_y)
+
+  test_m <- test_data %>% filter(Moda == moda) %>% arrange(ds)
+  if (length(pred_y) != nrow(test_m)) {
+    stop(paste("Panjang prediksi dan data testing berbeda untuk", moda))
+  }
+
+  prediksi_sarima_intervention[[moda]] <- tibble(
+    ds = test_m$ds,
+    Moda = moda,
+    Actual = test_m$y,
+    Predicted = pred_y,
+    Model = "SARIMA"
+  )
+
+  model_sarima_intervention[[moda]] <- model_initial
+  residual_intervention[[moda]] <- as.numeric(
+    na.omit(residuals(model_initial))
+  )
+  coef_est <- stats::coef(model_initial)
+  coef_se <- sqrt(diag(model_initial$var.coef))
+  intervention_coefficients[[moda]] <- tibble(
+    Moda = moda,
+    Parameter = names(coef_est),
+    Koefisien = as.numeric(coef_est),
+    Std_Error = as.numeric(coef_se[names(coef_est)]),
+    P_Value = 2 * stats::pnorm(
+      abs(as.numeric(coef_est) / as.numeric(coef_se[names(coef_est)])),
+      lower.tail = FALSE
+    )
+  )
+}
+
+prediksi_sarima_intervention <- bind_rows(prediksi_sarima_intervention)
+intervention_coefficients <- bind_rows(intervention_coefficients)
+
+intervention_coefficients
+```
+
+### Diagnostik residual SARIMA sebelum GARCH
+
+Diagnostik ini memeriksa persamaan rataan sebelum residual dimodelkan
+lebih lanjut menggunakan GARCH. Hasilnya dibandingkan dengan
+`residual_diagnostics_sarima_aicc` untuk menilai dampak penambahan
+intervensi pada orde SARIMA yang sama.
+
+```{r}
+residual_diagnostics_intervention <- purrr::map_dfr(moda_list, function(moda) {
+  e <- as.numeric(residual_intervention[[moda]])
+  e <- e[is.finite(e)]
+  lag_lb <- min(24, floor(length(e) / 5))
+
+  lb <- Box.test(e, lag = lag_lb, type = "Ljung-Box")
+  lb_sq <- Box.test(e^2, lag = lag_lb, type = "Ljung-Box")
+  shapiro <- if (length(e) >= 3 && length(e) <= 5000) {
+    shapiro.test(e)$p.value
+  } else NA_real_
+  mean_test <- t.test(e, mu = 0)
+
+  tibble(
+    Moda = moda,
+    N = length(e),
+    Lag = lag_lb,
+    Ljung_Box_p = lb$p.value,
+    Ljung_Box_Squared_p = lb_sq$p.value,
+    Shapiro_p = shapiro,
+    Mean_Residual = mean(e),
+    Mean_t_test_p = mean_test$p.value
+  )
+})
+
+residual_diagnostics_intervention
+
+# Perbandingan diagnostik baseline dan intervention pada orde SARIMA sama.
+residual_diagnostics_comparison <- residual_diagnostics_sarima_aicc %>%
+  dplyr::select(
+    Moda,
+    Ljung_Box_p,
+    Ljung_Box_Squared_p
+  ) %>%
+  dplyr::rename(
+    Ljung_Box_p_SARIMA_AICc = Ljung_Box_p,
+    Ljung_Box_Squared_p_SARIMA_AICc = Ljung_Box_Squared_p
+  ) %>%
+  dplyr::left_join(
+    residual_diagnostics_intervention %>%
+      dplyr::select(
+        Moda,
+        Ljung_Box_p,
+        Ljung_Box_Squared_p
+      ) %>%
+      dplyr::rename(
+        Ljung_Box_p_Intervention = Ljung_Box_p,
+        Ljung_Box_Squared_p_Intervention = Ljung_Box_Squared_p
+      ),
+    by = "Moda"
+  )
+
+residual_diagnostics_comparison
+```
+
+## Diagnostik dan Estimasi GARCH
+
+GARCH diterapkan setelah SARIMA (dengan intervensi), menggunakan
+residual persamaan rataan tersebut untuk memodelkan varians bersyarat.
+Spesifikasi awal yang digunakan adalah sGARCH(1,1) dengan distribusi
+inovasi Student-t. GARCH memodelkan volatilitas residual; model ini
+tidak dengan sendirinya memperbaiki autokorelasi pada persamaan rataan
+atau mengubah ramalan titik SARIMA.
+
+```{r}
+if (!requireNamespace("rugarch", quietly = TRUE)) {
+  stop("Paket 'rugarch' belum tersedia. Jalankan install.packages('rugarch'), lalu render ulang dokumen.")
+}
+
+arch_diagnostics <- purrr::map_dfr(moda_list, function(moda) {
+  e <- residual_intervention[[moda]]
+  arch_test <- FinTS::ArchTest(e, lags = min(12, floor(length(e) / 5)))
+  tibble(
+    Moda = moda,
+    ARCH_LM_Statistic = as.numeric(arch_test$statistic),
+    ARCH_LM_pvalue = arch_test$p.value
+  )
+})
+
+arch_diagnostics
+```
+
+```{r}
+# Spesifikasi GARCH(1,1): Student-t (utama) dan Normal (cadangan)
+garch_spec_std <- rugarch::ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "std"
+)
+garch_spec_norm <- rugarch::ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "norm"
+)
+garch_spec <- garch_spec_std
+
+garch_se_ok <- function(fit) {
+  m <- tryCatch(fit@fit$matcoef, error = function(e) NULL)
+  !is.null(m) &&
+    all(is.finite(m[, " Std. Error"])) &&
+    all(is.finite(m[, "Pr(>|t|)"]))
+}
+
+fit_garch_scaled <- function(e) {
+  e <- as.numeric(e)
+  e <- e[is.finite(e)]
+  if (length(e) < 30 || sd(e) == 0) {
+    stop("Residual tidak mencukupi untuk estimasi GARCH.")
+  }
+  s <- sd(e)
+  e_s <- e / s
+
+  # Urutan percobaan: Student-t dulu; Normal hanya jika semua gagal.
+  kandidat <- list(
+    list(dist = "std",  spec = garch_spec_std,  solver = "hybrid"),
+    list(dist = "std",  spec = garch_spec_std,  solver = "solnp"),
+    list(dist = "std",  spec = garch_spec_std,  solver = "nlminb"),
+    list(dist = "norm", spec = garch_spec_norm, solver = "hybrid"),
+    list(dist = "norm", spec = garch_spec_norm, solver = "solnp")
+  )
+
+  konvergen_pertama <- NULL
+  for (k in kandidat) {
+    fit <- tryCatch(
+      suppressWarnings(
+        rugarch::ugarchfit(spec = k$spec, data = e_s, solver = k$solver)
+      ),
+      error = function(err) NULL
+    )
+    if (is.null(fit) || fit@fit$convergence != 0) next
+
+    hasil <- list(
+      fit = fit, scale = s, n = length(e_s),
+      dist = k$dist, solver = k$solver, se_ok = garch_se_ok(fit)
+    )
+    if (hasil$se_ok) return(hasil)                 # SE & p-value lengkap
+    if (is.null(konvergen_pertama)) konvergen_pertama <- hasil
+  }
+
+  if (is.null(konvergen_pertama)) stop("GARCH tidak konvergen pada semua solver.")
+  konvergen_pertama                                  # konvergen, tetapi SE tidak lengkap
+}
+
+garch_fits <- list()
+garch_models <- list()
+garch_scale <- list()
+garch_forecasts <- list()
+garch_diagnostics <- list()
+
+for (moda in moda_list) {
+  res <- fit_garch_scaled(residual_intervention[[moda]])
+  fit <- res$fit
+  s <- res$scale
+  cf <- fit@fit$coef
+
+  garch_fits[[moda]] <- res
+  garch_models[[moda]] <- fit
+  garch_scale[[moda]] <- s
+
+  test_m <- test_data %>% filter(Moda == moda) %>% arrange(ds)
+  fc_garch <- rugarch::ugarchforecast(fit, n.ahead = nrow(test_m))
+
+  # Conditional SD dikembalikan ke skala residual data transformasi
+  garch_forecasts[[moda]] <- tibble(
+    ds = test_m$ds,
+    Moda = moda,
+    Conditional_SD = as.numeric(rugarch::sigma(fc_garch)) * s
+  )
+
+  garch_diagnostics[[moda]] <- tibble(
+    Moda = moda,
+    Distribusi = res$dist,
+    Solver = res$solver,
+    SE_Lengkap = res$se_ok,
+    Omega = unname(cf["omega"]) * s^2,
+    Alpha1 = unname(cf["alpha1"]),
+    Beta1 = unname(cf["beta1"]),
+    Persistence = unname(cf["alpha1"] + cf["beta1"]),
+    # rugarch melaporkan AIC per observasi; AIC total ada pada bagian perbandingan.
+    AIC_per_Obs = as.numeric(fit@fit$ics[1])
+  )
+}
+
+garch_forecasts <- bind_rows(garch_forecasts)
+garch_diagnostics <- bind_rows(garch_diagnostics)
+
+garch_diagnostics
+```
+
+```{r}
+# Koefisien GARCH(1,1) beserta p-value (format panjang).
+# P_Value        : dari matriks informasi (Hessian) standar.
+# P_Value_Robust : dari galat baku robust (Bollerslev-Wooldridge), dipakai
+#                  sebagai cadangan bila P_Value tidak tersedia.
+tabel_koefisien_garch <- purrr::map_dfr(moda_list, function(moda) {
+  fit <- garch_models[[moda]]
+  s <- garch_scale[[moda]]
+  mat <- fit@fit$matcoef
+  rob <- tryCatch(fit@fit$robust.matcoef, error = function(e) NULL)
+  par <- rownames(mat)
+  faktor <- ifelse(par == "omega", s^2, 1)
+  
+  tibble(
+    Moda = moda,
+    Parameter = par,
+    Estimate = as.numeric(mat[, 1]) * faktor,
+    Std_Error = as.numeric(mat[, 2]) * faktor,
+    P_Value = as.numeric(mat[, 4]),
+    P_Value_Robust = if (!is.null(rob)) {
+      as.numeric(rob[par, 4])
+    } else NA_real_
+  )
+})
+
+tabel_koefisien_garch
+```
+
+```{r}
+for (moda in moda_list) {
+  cat("\n==========", moda, "==========\n")
+  fit <- garch_models[[moda]]
+  cat("Konvergensi:", fit@fit$convergence,
+      "| Distribusi:", garch_fits[[moda]]$dist,
+      "| Solver:", garch_fits[[moda]]$solver, "\n")
+  print(fit@fit$matcoef)
+  print(fit@fit$robust.matcoef)
+}
+```
+
+```{r}
+# Diagnostik standardized residual setelah pemodelan GARCH.
+# Residual distandardisasi digunakan untuk mengevaluasi persamaan mean
+# dan variance setelah estimasi GARCH.
+garch_residual_diagnostics <- purrr::map_dfr(moda_list, function(moda) {
+  z <- as.numeric(
+    rugarch::residuals(garch_models[[moda]], standardize = TRUE)
+  )
+  z <- z[is.finite(z)]
+
+  lag_lb <- min(24, floor(length(z) / 5))
+  lag_arch <- min(12, floor(length(z) / 5))
+  if (length(z) < 30 || lag_lb < 1 || lag_arch < 1) {
+    stop("Standardized residual tidak mencukupi untuk diagnostik: ", moda)
+  }
+
+  lb <- Box.test(z, lag = lag_lb, type = "Ljung-Box")
+  lb_sq <- Box.test(z^2, lag = lag_lb, type = "Ljung-Box")
+  arch <- FinTS::ArchTest(z, lags = lag_arch)
+  shapiro <- if (length(z) >= 3 && length(z) <= 5000) {
+    shapiro.test(z)$p.value
+  } else NA_real_
+  mean_test <- t.test(z, mu = 0)
+
+  tibble(
+    Moda = moda,
+    N = length(z),
+    Lag = lag_lb,
+    Ljung_Box_p = lb$p.value,
+    Ljung_Box_Squared_p = lb_sq$p.value,
+    ARCH_LM_p = arch$p.value,
+    Shapiro_p = shapiro,
+    Mean_Standardized_Residual = mean(z),
+    Mean_t_test_p = mean_test$p.value
+  )
+})
+
+garch_residual_diagnostics
+
+```
+
+### Ringkasan diagnostik residual bertahap
+
+Tabel berikut merangkum diagnostik residual pada tiga tahapan dengan
+orde SARIMA dasar yang sama: SARIMA-AICc, SARIMA (dengan intervensi),
+dan standardized residual setelah GARCH.
+
+```{r}
+# DIAGNOSTIK RESIDUAL TIGA TAHAP
+# 1. SARIMA baseline
+diag_baseline <- residual_diagnostics %>%
+  dplyr::select(
+    Moda,
+    LB_Residual = Ljung_Box_p,
+    LB_Squared = Ljung_Box_Squared_p
+  ) %>%
+  dplyr::left_join(
+    arch_diagnostics_baseline %>%
+      dplyr::select(
+        Moda,
+        ARCH_LM = ARCH_LM_pvalue
+      ),
+    by = "Moda"
+  ) %>%
+  dplyr::mutate(
+    Tahap = "SARIMA baseline"
+  )
+
+# 2. SARIMA dengan intervensi
+diag_intervention <- residual_diagnostics_intervention %>%
+  dplyr::select(
+    Moda,
+    LB_Residual = Ljung_Box_p,
+    LB_Squared = Ljung_Box_Squared_p
+  ) %>%
+  dplyr::left_join(
+    arch_diagnostics %>%
+      dplyr::select(
+        Moda,
+        ARCH_LM = ARCH_LM_pvalue
+      ),
+    by = "Moda"
+  ) %>%
+  dplyr::mutate(
+    Tahap = "SARIMA intervention"
+  )
+
+# 3. Standardized residual setelah GARCH
+diag_garch <- garch_residual_diagnostics %>%
+  dplyr::transmute(
+    Moda,
+    Tahap = "SARIMA intervention GARCH",
+    LB_Residual = Ljung_Box_p,
+    LB_Squared = Ljung_Box_Squared_p,
+    ARCH_LM = ARCH_LM_p
+  )
+
+# Gabungkan ketiga tahap
+residual_diagnostics_all_stages <- dplyr::bind_rows(
+  diag_baseline,
+  diag_intervention,
+  diag_garch
+) %>%
+  dplyr::mutate(
+    Tahap = factor(
+      Tahap,
+      levels = c(
+        "SARIMA baseline",
+        "SARIMA intervention",
+        "SARIMA intervention GARCH"
+      )
+    )
+  ) %>%
+  dplyr::arrange(
+    match(Moda, moda_list),
+    Tahap
+  )
+
+residual_diagnostics_all_stages
+```
+
+```{r}
+# Visualisasi volatilitas bersyarat hasil GARCH pada horizon testing.
+ggplot(garch_forecasts, aes(x = ds, y = Conditional_SD)) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  labs(
+    title = "Conditional Standard Deviation Forecast from SARIMA-GARCH",
+    x = "Period", y = "Conditional standard deviation"
+  ) +
+  theme_minimal()
+```
+
+Catatan interpretasi: `Conditional_SD` berada pada skala residual
+transformasi, bukan skala jumlah kunjungan. Karena persamaan GARCH
+digunakan untuk memodelkan volatilitas, ramalan titik pada bagian ini
+tetap berasal dari persamaan rataan SARIMA. Diagnostik standardized
+residual digunakan untuk memeriksa apakah dinamika heteroskedastisitas
+telah tertangani secara memadai.
+
+## Perbandingan SARIMA dan SARIMA-GARCH
+
+Kedua model memakai persamaan rataan yang sama, sehingga ramalan titik
+keduanya identik. GARCH hanya menambahkan model varians bersyarat.
+Perbandingan karena itu dilakukan melalui kriteria informasi (AICc
+sebagai kriteria utama, dengan AIC dan BIC sebagai pelengkap) serta
+diagnostik residual. Log-likelihood kedua model dihitung dari residual
+persamaan rataan yang sama (SARIMA di sini adalah SARIMA dengan variabel
+intervensi): SARIMA memakai likelihood Normal dengan varians konstan,
+sedangkan SARIMA-GARCH memakai likelihood GARCH(1,1) yang dikembalikan
+ke skala residual asli (dikurangi `n * log(s)` akibat penskalaan). Nilai
+AICc/AIC/BIC yang lebih kecil menunjukkan model yang lebih baik. Nilai
+ini tidak persis sama dengan AICc bawaan `forecast::Arima` karena basis
+likelihood-nya diseragamkan. GARCH dan SARIMA diestimasi dua tahap,
+sehingga likelihood gabungannya bersifat pendekatan.
+
+```{r}
+ic_bandingan <- purrr::map_dfr(moda_list, function(moda) {
+  e <- as.numeric(residual_intervention[[moda]])
+  e <- e[is.finite(e)]
+  n <- length(e)
+
+  k_arima <- length(stats::coef(model_sarima_intervention[[moda]]))
+  fit <- garch_models[[moda]]
+  s <- garch_scale[[moda]]
+  k_garch <- length(fit@fit$coef)
+
+  ll_int <- sum(dnorm(e, mean = 0, sd = sqrt(mean(e^2)), log = TRUE))
+  ll_ig <- as.numeric(rugarch::likelihood(fit)) - n * log(s)
+
+  k_int <- k_arima + 1
+  k_ig <- k_arima + k_garch
+
+  tibble(
+    Moda = moda,
+    Model = c("SARIMA", "SARIMA-GARCH"),
+    N = n,
+    k = c(k_int, k_ig),
+    LogLik = c(ll_int, ll_ig)
+  ) %>%
+    mutate(
+      AIC = -2 * LogLik + 2 * k,
+      AICc = AIC + (2 * k * (k + 1)) / (N - k - 1),
+      BIC = -2 * LogLik + log(N) * k
+    )
+})
+
+ic_bandingan
+
+ringkasan_ic <- ic_bandingan %>%
+  filter(Model == "SARIMA") %>%
+  transmute(Moda, AICc_SARIMA = AICc, AIC_SARIMA = AIC, BIC_SARIMA = BIC) %>%
+  left_join(
+    ic_bandingan %>%
+      filter(Model == "SARIMA-GARCH") %>%
+      transmute(Moda, AICc_SARIMA_GARCH = AICc,
+                AIC_SARIMA_GARCH = AIC, BIC_SARIMA_GARCH = BIC),
+    by = "Moda"
+  ) %>%
+  mutate(
+    Delta_AICc = AICc_SARIMA - AICc_SARIMA_GARCH,   # > 0: GARCH lebih baik
+    Delta_AIC = AIC_SARIMA - AIC_SARIMA_GARCH,
+    Delta_BIC = BIC_SARIMA - BIC_SARIMA_GARCH,
+    Terbaik_AICc = ifelse(Delta_AICc > 0, "SARIMA-GARCH", "SARIMA"),
+    Terbaik_AIC = ifelse(Delta_AIC > 0, "SARIMA-GARCH", "SARIMA"),
+    Terbaik_BIC = ifelse(Delta_BIC > 0, "SARIMA-GARCH", "SARIMA")
+  ) %>%
+  arrange(match(Moda, moda_list))
+
+ringkasan_ic
+```
+
+```{r}
+# Diagnostik efek ARCH sebelum dan sesudah GARCH
+perbandingan_diagnostik <- arch_diagnostics %>%
+  dplyr::select(Moda, ARCH_LM_p_SARIMA = ARCH_LM_pvalue) %>%
+  left_join(
+    residual_diagnostics_intervention %>%
+      dplyr::select(Moda, LB_Sq_p_SARIMA = Ljung_Box_Squared_p),
+    by = "Moda"
+  ) %>%
+  left_join(
+    garch_residual_diagnostics %>%
+      dplyr::select(Moda,
+                    ARCH_LM_p_SARIMA_GARCH = ARCH_LM_p,
+                    LB_Sq_p_SARIMA_GARCH = Ljung_Box_Squared_p),
+    by = "Moda"
+  ) %>%
+  arrange(match(Moda, moda_list))
+
+perbandingan_diagnostik
+
+# Akurasi testing (rolling one-step-ahead). Ramalan titik identik karena
+# GARCH tidak mengubah persamaan rataan.
+akurasi_int <- prediksi_sarima_intervention %>%
+  group_by(Moda) %>%
+  summarise(
+    MAE = mean(abs(Actual - Predicted)),
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAPE = mean(abs(Actual - Predicted) / Actual) * 100,
+    .groups = "drop"
+  )
+
+akurasi_bandingan <- bind_rows(
+  akurasi_int %>% mutate(Model = "SARIMA"),
+  akurasi_int %>% mutate(Model = "SARIMA-GARCH")
+) %>%
+  arrange(match(Moda, moda_list), Model)
+
+akurasi_bandingan
+```
+
+```{r}
+ggplot(ringkasan_ic, aes(x = factor(Moda, levels = moda_list), y = Delta_AICc)) +
+  geom_col(fill = "#E76F51", width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  scale_x_discrete(labels = mode_labels) +
+  labs(
+    title = "AICc Difference: SARIMA minus SARIMA-GARCH",
+    subtitle = "Positive values indicate that adding GARCH improves AICc",
+    x = NULL, y = "Delta AICc"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+# Pemodelan SARIMA-XGBoost
+
+## Rancangan Pemodelan
+
+Pemodelan difokuskan pada satu model, yaitu SARIMA-XGBoost. Komponen
+SARIMA yang digunakan adalah SARIMA awal (baseline) dengan spesifikasi
+AICc terkecil (`selected_by_aicc`) untuk setiap moda, tanpa variabel
+intervensi dan tanpa GARCH. Model ini sama dengan SARIMA-AICc pada tahap
+evaluasi baseline, sehingga ramalan rataan hybrid identik dengan ramalan
+SARIMA-AICc.
+
+SARIMA-AICc menghasilkan ramalan satu langkah, dan galat ramalannya
+(aktual dikurangi ramalan pada skala transformasi) dipelajari oleh
+XGBoost. Agar hyperparameter XGBoost (gamma, lambda, alpha) bekerja pada
+skala yang sebanding, galat dibagi satu skala konstan per moda, yaitu
+simpangan baku robust (MAD) galat OOF pada periode training. Koreksi
+XGBoost dikalikan kembali dengan skala konstan tersebut sebelum
+ditambahkan pada ramalan SARIMA-AICc. Hasil akhirnya kemudian
+dikembalikan ke skala jumlah kunjungan.
+
+Analisis dilakukan secara terpisah untuk empat seri, yaitu Pintu Udara,
+Pintu Laut, Pintu Darat, dan Total. Periode training berakhir pada
+Desember 2022, sedangkan periode testing dimulai Januari 2023 hingga
+September 2026. Hyperparameter XGBoost ditentukan menggunakan Random
+Search dengan rolling-origin (expanding-window) cross-validation pada
+residual OOF. Faktor shrinkage koreksi dipilih dari CV yang sama dan
+dapat bernilai 0 apabila XGBoost tidak memperbaiki ramalan. Periode
+testing tidak digunakan dalam proses optimasi.
+
+## Pembentukan Fitur Residual
+
+Residual out-of-fold dibentuk melalui prediksi one-step-ahead. Pada
+setiap waktu t, SARIMA-AICc hanya diestimasi menggunakan observasi
+sebelum t, lalu galat ramalan satu langkah dihitung terhadap aktual
+bulan t dan dibagi skala konstan moda. Dengan demikian, target XGBoost
+dibentuk tanpa menggunakan observasi target saat estimasi model.
+
+Fitur XGBoost terdiri atas lag residual, indikator musiman bulanan,
+dummy kalender, dan dummy structural break. Dummy structural break
+menggunakan breakpoint yang telah diidentifikasi dari data training.
+
+Catatan implementasi: (1) SARIMA-AICc tidak memakai variabel intervensi
+(`xreg`) maupun GARCH; (2) fit SARIMA memakai fallback bertingkat (ML,
+CSS-ML, CSS), dan tahap serta alasan kegagalan dicatat per origin; (3)
+lag residual dibentuk menurut tanggal kalender dan bernilai NA bila
+origin gagal, sehingga baris tidak dibuang (XGBoost menangani NA secara
+native); (4) skala galat dihitung hanya dari galat OOF periode training
+dan dipakai tetap pada testing dan forecasting; (5) galat
+terstandarisasi di-winsorize pada +-3 agar guncangan COVID-19 tidak
+mendominasi pelatihan, karena guncangan tersebut tidak lagi diserap oleh
+intervensi.
+
+```{r}
+# PEMBENTUKAN RESIDUAL OOF
+# HYBRID SARIMA-AICc + XGBOOST
+
+# 1. DEFINISI FITUR XGBOOST
+calendar_dummy_features <- c(
+  "D_Ramadan", "D_IdulFitri", "D_Imlek", "D_Nyepi",
+  "D_Paskah", "D_Natal", "D_TahunBaru"
+)
+
+resid_lag_features <- c(
+  "resid_lag_1",
+  "resid_lag_2",
+  "resid_lag_3",
+  "resid_lag_12"
+)
+
+xgb_residual_features <- c(
+  resid_lag_features,
+  "month_sin",
+  "month_cos",
+  calendar_dummy_features,
+  break_feature_names
+)
+
+
+# 2. FUNGSI PEMBENTUKAN FITUR KALENDER DAN BREAK
+make_residual_feature_table <- function(dates, moda) {
+  
+  dates <- as.Date(dates)
+  
+  out <- tibble(ds = dates) %>%
+    dplyr::left_join(
+      calendar_features,
+      by = "ds"
+    ) %>%
+    dplyr::left_join(
+      break_features_data %>%
+        dplyr::filter(Moda == moda) %>%
+        dplyr::select(-Moda),
+      by = "ds"
+    )
+  
+  # Fitur musiman
+  bulan <- lubridate::month(out$ds)
+  
+  out$month_sin <- sin(2 * pi * bulan / 12)
+  out$month_cos <- cos(2 * pi * bulan / 12)
+  
+  # Dummy kalender
+  for (nm in calendar_dummy_features) {
+    if (!nm %in% names(out)) {
+      out[[nm]] <- 0L
+    }
+    out[[nm]][is.na(out[[nm]])] <- 0L
+  }
+  
+  # Dummy structural break
+  for (nm in break_feature_names) {
+    if (!nm %in% names(out)) {
+      out[[nm]] <- 0L
+    }
+    out[[nm]][is.na(out[[nm]])] <- 0L
+  }
+  
+  out %>%
+    dplyr::select(
+      ds,
+      dplyr::all_of(
+        setdiff(
+          xgb_residual_features,
+          resid_lag_features
+        )
+      )
+    )
+}
+
+
+
+# 3. KONFIGURASI DAN FUNGSI BANTU
+# Riwayat minimum sebelum origin OOF pertama (bulan). Nilai lebih kecil
+# menambah jumlah residual OOF; D = 1 membutuhkan minimal sekitar 36 bulan.
+oof_min_history <- 84L
+
+# Galat di sekitar guncangan COVID-19 sangat ekstrem. Target dan lag XGBoost
+# di-winsorize pada +-winsor_c (satuan skala galat) agar beberapa titik tidak
+# mendominasi. Galat dibagi skala konstan per moda sehingga berskala satuan.
+winsor_c <- 3
+winsorize_resid <- function(x, c = winsor_c) pmax(pmin(x, c), -c)
+
+# Skala robust galat: MAD (sudah dikalikan 1,4826 secara default), dengan
+# cadangan simpangan baku bila MAD bernilai nol.
+robust_sd <- function(e) {
+  e <- as.numeric(e); e <- e[is.finite(e)]
+  s <- stats::mad(e)
+  if (!is.finite(s) || s <= 0) s <- stats::sd(e)
+  if (!is.finite(s) || s <= 0) stop("Skala galat OOF tidak valid.")
+  s
+}
+
+# Lag residual diambil berdasarkan tanggal kalender, bukan
+# posisi baris, sehingga origin yang gagal tidak menggeser lag.
+get_resid_lags <- function(hist_tbl, target_date) {
+  lag_at <- function(k) {
+    v <- hist_tbl$residual[match(target_date %m-% months(k), hist_tbl$ds)]
+    if (length(v) == 0L) NA_real_ else v
+  }
+  c(resid_lag_1 = lag_at(1), resid_lag_2 = lag_at(2),
+    resid_lag_3 = lag_at(3), resid_lag_12 = lag_at(12))
+}
+
+
+# 4. FUNGSI PEMBENTUKAN RESIDUAL OOF
+make_oof_residuals_aicc <- function(moda, min_history = oof_min_history) {
+  sp <- selected_by_aicc %>% dplyr::filter(Moda == !!moda)
+  if (nrow(sp) != 1) stop("Spesifikasi SARIMA tidak unik/tidak ditemukan: ", moda)
+
+  temp <- data %>% dplyr::filter(Moda == moda) %>% dplyr::arrange(ds) %>%
+    dplyr::mutate(z = log_transform_moda(y, moda))
+  n_train <- sum(temp$ds <= as.Date("2022-12-01"))
+  start_i <- max(min_history + 1L, 13L)
+  if (n_train < start_i) stop("Jumlah training tidak cukup untuk OOF: ", moda)
+
+  idx <- seq.int(start_i, n_train)
+  residual_full <- tibble::tibble(
+    ds = temp$ds[idx], Moda = moda,
+    residual_raw = NA_real_, Mean_Error = NA_real_
+  )
+  log_estimasi <- vector("list", length(idx))
+
+  for (k in seq_along(idx)) {
+    i <- idx[k]
+    stage <- "arima"; reason <- ""
+    method_used <- NA_character_
+
+    z_history <- as.numeric(temp$z[seq_len(i - 1L)])
+
+    # Fit bertingkat: ML, lalu CSS-ML, lalu CSS (SARIMA-AICc tanpa xreg).
+    fit_i <- NULL
+    for (meth in c("ML", "CSS-ML", "CSS")) {
+      fit_i <- tryCatch(
+        forecast::Arima(
+          z_history,
+          order = c(sp$p, sp$d, sp$q),
+          seasonal = list(order = c(sp$P, sp$D, sp$Q), period = 12),
+          method = meth
+        ),
+        error = function(e) { reason <<- conditionMessage(e); NULL }
+      )
+      if (!is.null(fit_i)) { method_used <- meth; break }
+    }
+
+    if (!is.null(fit_i)) {
+      stage <- "forecast"
+      pred_i <- tryCatch({
+        fc_i <- forecast::forecast(fit_i, h = 1)
+        as.numeric(fc_i$mean[1])
+      }, error = function(e) { reason <<- conditionMessage(e); NA_real_ })
+      if (is.finite(pred_i)) {
+        err_i <- as.numeric(temp$z[i] - pred_i)
+        if (is.finite(err_i)) {
+          residual_full$Mean_Error[k] <- err_i
+          stage <- "ok"
+        } else {
+          stage <- "error"
+          reason <- "Galat ramalan satu langkah tidak finite."
+        }
+      } else if (reason == "") {
+        reason <- "Ramalan satu langkah tidak finite."
+      }
+    }
+
+    log_estimasi[[k]] <- tibble::tibble(
+      Moda = moda, Tanggal = temp$ds[i], Metode = method_used,
+      Status = ifelse(stage == "ok", "Berhasil", "Gagal"),
+      Tahap_Gagal = ifelse(stage == "ok", NA_character_, stage),
+      Alasan = ifelse(stage == "ok", NA_character_, substr(reason, 1, 120))
+    )
+  }
+
+  log_estimasi_moda <- dplyr::bind_rows(log_estimasi)
+  message("OOF ", moda, " | Berhasil: ", sum(log_estimasi_moda$Status == "Berhasil"),
+          " | Gagal: ", sum(log_estimasi_moda$Status == "Gagal"))
+
+  # Skala konstan per moda: simpangan baku robust galat OOF (hanya training).
+  resid_scale <- robust_sd(residual_full$Mean_Error)
+  residual_full <- residual_full %>% dplyr::arrange(ds) %>%
+    dplyr::mutate(
+      Resid_Scale = resid_scale,
+      residual_raw = Mean_Error / resid_scale,
+      residual = winsorize_resid(residual_raw)
+    )
+
+  # Lag dihitung menurut urutan kalender. Origin yang gagal menjadi NA dan
+  # tidak menggeser lag. XGBoost menangani NA secara native, sehingga baris
+  # dengan lag NA tidak dibuang.
+  residual_oof <- residual_full %>% dplyr::mutate(
+    resid_lag_1 = dplyr::lag(residual, 1),
+    resid_lag_2 = dplyr::lag(residual, 2),
+    resid_lag_3 = dplyr::lag(residual, 3),
+    resid_lag_12 = dplyr::lag(residual, 12)
+  )
+  feature_table <- make_residual_feature_table(residual_oof$ds, moda)
+  residual_oof <- residual_oof %>% dplyr::left_join(feature_table, by = "ds") %>%
+    dplyr::filter(is.finite(residual)) %>%
+    dplyr::filter(dplyr::if_all(
+      dplyr::all_of(setdiff(xgb_residual_features, resid_lag_features)),
+      ~ is.finite(.x)
+    ))
+
+  if (nrow(residual_oof) < 24L) {
+    stop("Standardized residual OOF terlalu sedikit untuk moda: ", moda,
+         ". Jumlah akhir: ", nrow(residual_oof),
+         ". Periksa tabel estimasi_gagal (kolom Tahap_Gagal dan Alasan).")
+  }
+  if (nrow(residual_oof) < 48L) {
+    warning("Jumlah standardized residual OOF terbatas untuk moda: ", moda,
+            " (n = ", nrow(residual_oof),
+            "). Hasil tuning perlu ditafsirkan secara hati-hati.")
+  }
+  list(residual = residual_oof, residual_full = residual_full,
+       log = log_estimasi_moda, scale = resid_scale)
+}
+
+# 5. RESIDUAL OOF SELURUH MODA
+oof_result <- setNames(
+  lapply(moda_list, make_oof_residuals_aicc),
+  moda_list
+)
+
+# Dataset residual OOF (hanya origin berhasil) dan riwayat berbasis kalender
+# (origin gagal bernilai NA) untuk pembentukan lag saat testing dan forecasting.
+oof_residuals <- lapply(oof_result, function(x) x$residual)
+oof_residual_full <- lapply(oof_result, function(x) x$residual_full)
+
+# Skala konstan galat per moda (dari OOF training), dipakai pada testing dan forecasting.
+oof_resid_scale <- vapply(oof_result, function(x) x$scale, numeric(1))
+print(oof_resid_scale)
+
+# Log estimasi
+oof_estimation_log <- dplyr::bind_rows(lapply(oof_result, function(x) x$log))
+
+
+# 6. RINGKASAN RESIDUAL OOF
+oof_residuals_summary <- dplyr::bind_rows(
+  lapply(names(oof_residuals), function(m) {
+    oof_residuals[[m]] %>%
+      dplyr::summarise(
+        Moda = m,
+        N = dplyr::n(),
+        Awal = min(ds),
+        Akhir = max(ds),
+        Mean_Residual = mean(residual),
+        SD_Residual = sd(residual),
+        Skala_Galat = dplyr::first(Resid_Scale),
+        Persen_Winsorized = 100 * mean(abs(residual_raw) > winsor_c)
+      )
+  })
+)
+
+print(oof_residuals_summary)
+
+
+# 7. RINGKASAN KEBERHASILAN ESTIMASI DAN PENYEBAB KEGAGALAN
+print(oof_estimation_log %>% dplyr::count(Moda, Metode, Status))
+
+# Tahap dan alasan kegagalan per moda
+print(
+  oof_estimation_log %>%
+    dplyr::filter(Status == "Gagal") %>%
+    dplyr::count(Moda, Tahap_Gagal, Alasan, sort = TRUE)
+)
+
+# Tanggal estimasi gagal
+estimasi_gagal <- oof_estimation_log %>% dplyr::filter(Status == "Gagal")
+print(estimasi_gagal)
+
+
+# 8. PEMERIKSAAN KELENGKAPAN FITUR
+oof_feature_check <- dplyr::bind_rows(
+  lapply(names(oof_residuals), function(m) {
+    tibble(
+      Moda = m,
+      Fitur = xgb_residual_features,
+      Missing = sapply(
+        oof_residuals[[m]][xgb_residual_features],
+        function(x) sum(is.na(x))
+      )
+    )
+  })
+)
+
+# Hanya fitur dengan nilai hilang yang ditampilkan (lag NA diperbolehkan).
+print(oof_feature_check %>% dplyr::filter(Missing > 0))
+
+
+# 9. GABUNGAN SELURUH RESIDUAL OOF
+oof_residuals_all <- dplyr::bind_rows(oof_residuals)
+
+
+# 10. VISUALISASI RESIDUAL OOF
+ggplot2::ggplot(
+  oof_residuals_all,
+  ggplot2::aes(x = ds, y = residual)
+) +
+  ggplot2::geom_line(linewidth = 0.5) +
+  ggplot2::geom_hline(yintercept = c(-winsor_c, winsor_c),
+                      linetype = "dashed", color = "grey50") +
+  ggplot2::facet_wrap(~ Moda, scales = "free_y", labeller = mode_labeller) +
+  ggplot2::labs(
+    title = "Standardized Out-of-Fold Residuals of SARIMA-AICc",
+    subtitle = "Expanding-window one-step-ahead errors divided by a robust mode-specific scale (winsorized at the dashed lines)",
+    x = "Date",
+    y = "OOF residual"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+## Hyperparameter Tuning dengan Random Search
+
+Hyperparameter XGBoost ditentukan secara terpisah untuk setiap seri
+menggunakan Random Search. Sebanyak 40 kombinasi diambil secara acak
+dari ruang pencarian yang dibatasi pada pohon dangkal dan regularisasi
+kuat, ditambah satu konfigurasi baseline sederhana.
+
+Kandidat dievaluasi dengan rolling-origin cross-validation (expanding
+window) pada residual OOF: pada setiap fold, model dilatih pada seluruh
+residual OOF yang mendahului blok validasi sepanjang enam observasi,
+lalu memprediksi blok tersebut. Seluruh fold digabung menjadi satu RMSE
+CV. Satu holdout beranggotakan tiga titik tidak digunakan lagi karena
+pemilihan kandidat berdasarkan tiga observasi hampir sepenuhnya
+ditentukan oleh noise.
+
+RMSE CV dibandingkan dengan RMSE pembanding tanpa koreksi (ramalan
+residual sama dengan nol). Rasio `Rel_RMSE` di bawah 1 berarti koreksi
+XGBoost memperbaiki ramalan pada validasi. Setelah kandidat terbaik
+dipilih, faktor shrinkage koreksi (0; 0,25; 0,5; 0,75; atau 1) dipilih
+dari prediksi CV yang sama. Nilai 0 berarti pada data tersebut hybrid
+sebaiknya dilaporkan setara dengan SARIMA-AICc. Data testing (Januari
+2023–September 2026) tidak digunakan dalam pemilihan hyperparameter
+maupun shrinkage.
+
+```{r}
+# RANDOM SEARCH XGBOOST DENGAN ROLLING-ORIGIN CV PADA RESIDUAL OOF
+n_random_candidates <- 40L      # kandidat acak per moda (ditambah 1 baseline)
+cv_horizon <- 6L                # observasi OOF per fold validasi
+cv_min_train_frac <- 0.4        # porsi OOF awal yang selalu menjadi training
+minimum_training_size <- 24L
+shrink_grid <- c(0, 0.25, 0.5, 0.75, 1)
+
+# Fold expanding-window: training selalu mendahului validasi secara kronologis.
+make_cv_folds <- function(n_obs, horizon, min_train) {
+  if (n_obs < min_train + horizon) {
+    stop("OOF tidak cukup untuk rolling-origin CV. Tersedia ", n_obs,
+         " observasi, dibutuhkan minimal ", min_train + horizon, ".")
+  }
+  starts <- seq.int(min_train + 1L, n_obs, by = horizon)
+  lapply(starts, function(s) {
+    list(train = seq_len(s - 1L), valid = s:min(s + horizon - 1L, n_obs))
+  })
+}
+
+xgb_params_from <- function(cand) {
+  list(
+    objective = "reg:squarederror",
+    eval_metric = "rmse",
+    tree_method = "hist",
+    max_depth = as.integer(cand$max_depth),
+    eta = cand$eta,
+    min_child_weight = cand$min_child_weight,
+    subsample = cand$subsample,
+    colsample_bytree = cand$colsample_bytree,
+    gamma = cand$gamma,
+    lambda = cand$lambda,
+    alpha = cand$alpha,
+    nthread = 1,
+    seed = 123
+  )
+}
+
+fit_predict_xgb <- function(cand, x_train, y_train, x_valid) {
+  fit <- xgboost::xgb.train(
+    params = xgb_params_from(cand),
+    data = xgboost::xgb.DMatrix(data = x_train, label = y_train),
+    nrounds = as.integer(cand$nrounds),
+    verbose = 0
+  )
+  as.numeric(predict(fit, xgboost::xgb.DMatrix(data = x_valid)))
+}
+
+random_search_xgb <- function(moda,
+                              n_candidates = 40L,
+                              horizon = 6L,
+                              seed = 123L) {
+
+  resid_data <- oof_residuals[[moda]] %>%
+    dplyr::arrange(ds) %>%
+    dplyr::filter(is.finite(residual))
+
+  # Lag yang bernilai NA diperbolehkan (ditangani XGBoost sebagai missing).
+  x_all <- as.matrix(resid_data[, xgb_residual_features, drop = FALSE])
+  storage.mode(x_all) <- "double"
+  y_all <- resid_data$residual
+  n_obs <- nrow(x_all)
+
+  min_train <- max(minimum_training_size, ceiling(cv_min_train_frac * n_obs))
+  folds <- make_cv_folds(n_obs, horizon, min_train)
+  valid_idx <- sort(unique(unlist(lapply(folds, `[[`, "valid"))))
+
+  cat("\n====================================\n")
+  cat("Random Search -", moda, "\n")
+  cat("Jumlah OOF:", n_obs, "| Fold CV:", length(folds),
+      "| Observasi validasi:", length(valid_idx), "\n")
+  cat("====================================\n")
+
+  set.seed(seed)
+
+  candidates <- tibble::tibble(
+    candidate = seq_len(n_candidates),
+    max_depth = sample(1:3, n_candidates, replace = TRUE),
+    eta = runif(n_candidates, min = 0.01, max = 0.15),
+    min_child_weight = runif(n_candidates, min = 1, max = 8),
+    gamma = runif(n_candidates, min = 0, max = 1),
+    lambda = runif(n_candidates, min = 1, max = 10),
+    alpha = runif(n_candidates, min = 0, max = 2),
+    nrounds = sample(c(30L, 50L, 75L, 100L, 150L), n_candidates, replace = TRUE),
+    subsample = runif(n_candidates, min = 0.6, max = 1),
+    colsample_bytree = runif(n_candidates, min = 0.6, max = 1)
+  )
+
+  baseline_candidate <- tibble::tibble(
+    candidate = 0L, max_depth = 1L, eta = 0.05, min_child_weight = 1,
+    gamma = 0, lambda = 5, alpha = 0.5, nrounds = 50L,
+    subsample = 1, colsample_bytree = 1
+  )
+  candidates <- dplyr::bind_rows(baseline_candidate, candidates)
+
+  # Pembanding tanpa koreksi: ramalan residual = 0 (hybrid = SARIMA-AICc).
+  rmse_zero <- sqrt(mean(y_all[valid_idx]^2))
+
+  results <- vector("list", nrow(candidates))
+  cv_predictions <- vector("list", nrow(candidates))
+
+  for (i in seq_len(nrow(candidates))) {
+    cand_i <- candidates[i, ]
+    pred_i <- rep(NA_real_, n_obs)
+    for (fd in folds) {
+      p <- tryCatch(
+        fit_predict_xgb(cand_i, x_all[fd$train, , drop = FALSE],
+                        y_all[fd$train], x_all[fd$valid, , drop = FALSE]),
+        error = function(e) rep(NA_real_, length(fd$valid))
+      )
+      pred_i[fd$valid] <- p
+    }
+    ok <- all(is.finite(pred_i[valid_idx]))
+    rmse_i <- if (ok) sqrt(mean((y_all[valid_idx] - pred_i[valid_idx])^2)) else NA_real_
+    cv_predictions[[i]] <- pred_i
+    results[[i]] <- cand_i %>% dplyr::mutate(
+      CV_RMSE = rmse_i,
+      CV_RMSE_Zero = rmse_zero,
+      Rel_RMSE = rmse_i / rmse_zero,
+      Status = ifelse(is.finite(rmse_i), "Berhasil", "Gagal")
+    )
+  }
+
+  search_history <- dplyr::bind_rows(results)
+  valid_rows <- which(is.finite(search_history$CV_RMSE))
+  if (length(valid_rows) == 0L) {
+    stop("Seluruh kandidat Random Search gagal pada moda: ", moda)
+  }
+  best_row <- valid_rows[which.min(search_history$CV_RMSE[valid_rows])]
+  best_pred <- cv_predictions[[best_row]]
+
+  # Faktor shrinkage koreksi dipilih dari prediksi CV kandidat terbaik.
+  # Nilai 0 berarti koreksi XGBoost tidak digunakan.
+  shrink_rmse <- sapply(shrink_grid, function(a) {
+    sqrt(mean((y_all[valid_idx] - a * best_pred[valid_idx])^2))
+  })
+  best_shrink <- shrink_grid[which.min(shrink_rmse)]
+
+  best <- search_history[best_row, ] %>%
+    dplyr::mutate(
+      Moda = moda,
+      best_nrounds = as.integer(nrounds),
+      shrink = best_shrink,
+      CV_RMSE_Shrink = min(shrink_rmse),
+      Rel_RMSE_Shrink = min(shrink_rmse) / rmse_zero,
+      N_OOF = n_obs,
+      N_Fold = length(folds)
+    ) %>%
+    dplyr::select(
+      Moda, max_depth, eta, min_child_weight, subsample, colsample_bytree,
+      gamma, lambda, alpha, nrounds, best_nrounds, shrink,
+      CV_RMSE, CV_RMSE_Zero, Rel_RMSE, Rel_RMSE_Shrink, N_OOF, N_Fold
+    )
+
+  list(
+    best_params = best,
+    history = search_history %>% dplyr::arrange(CV_RMSE),
+    shrink_curve = tibble::tibble(shrink = shrink_grid, CV_RMSE = shrink_rmse,
+                                  Rel_RMSE = shrink_rmse / rmse_zero)
+  )
+}
+
+
+# ------------------------------------------------------------
+# JALANKAN RANDOM SEARCH UNTUK SELURUH MODA
+# ------------------------------------------------------------
+
+tuning_hybrid <- setNames(
+  lapply(seq_along(moda_list), function(i) {
+    random_search_xgb(
+      moda = moda_list[i],
+      n_candidates = n_random_candidates,
+      horizon = cv_horizon,
+      seed = 123L + i
+    )
+  }),
+  moda_list
+)
+
+
+# ------------------------------------------------------------
+# EKSTRAKSI HYPERPARAMETER TERBAIK
+# ------------------------------------------------------------
+# Rel_RMSE < 1 berarti koreksi XGBoost lebih baik daripada tanpa koreksi
+# pada validasi CV. Rel_RMSE_Shrink adalah nilai setelah shrinkage dipilih.
+# shrink = 0 berarti pada data ini XGBoost tidak menambah nilai.
+
+best_hyperparameters_hybrid <- dplyr::bind_rows(
+  lapply(names(tuning_hybrid), function(m) tuning_hybrid[[m]]$best_params)
+) %>%
+  dplyr::relocate(Moda)
+
+print(best_hyperparameters_hybrid)
+
+
+# ------------------------------------------------------------
+# RIWAYAT RANDOM SEARCH SELURUH MODA
+# ------------------------------------------------------------
+
+random_search_history_hybrid <- dplyr::bind_rows(
+  lapply(names(tuning_hybrid), function(m) {
+    tuning_hybrid[[m]]$history %>% dplyr::mutate(Moda = m, .before = 1)
+  })
+)
+
+print(
+  random_search_history_hybrid %>%
+    dplyr::group_by(Moda) %>%
+    dplyr::slice_min(order_by = CV_RMSE, n = 5, with_ties = FALSE) %>%
+    dplyr::ungroup()
+)
+
+# Kurva shrinkage per moda
+print(dplyr::bind_rows(lapply(names(tuning_hybrid), function(m) {
+  tuning_hybrid[[m]]$shrink_curve %>% dplyr::mutate(Moda = m, .before = 1)
+})))
+```
+
+## Estimasi Model SARIMA-XGBoost dan Evaluasi Testing
+
+Setelah hyperparameter optimal diperoleh, XGBoost dilatih kembali
+menggunakan seluruh residual OOF pada periode training. Evaluasi testing
+dilakukan secara rolling one-step-ahead. Ramalan SARIMA-AICc menggunakan
+aktual hingga bulan sebelum target, sedangkan koreksi XGBoost
+menggunakan residual yang telah teramati sampai bulan sebelumnya,
+dikalikan faktor shrinkage hasil CV dan skala galat moda. Lag residual
+diambil berdasarkan tanggal kalender. Aktual bulan target baru
+ditambahkan setelah prediksi selesai sehingga tidak terjadi kebocoran
+informasi.
+
+```{r}
+fit_final_residual_xgb <- function(moda) {
+  train_resid <- oof_residuals[[moda]] %>%
+    dplyr::arrange(ds) %>%
+    dplyr::filter(is.finite(residual))
+  best <- tuning_hybrid[[moda]]$best_params
+
+  x <- as.matrix(train_resid[, xgb_residual_features, drop = FALSE])
+  storage.mode(x) <- "double"
+  dtrain <- xgboost::xgb.DMatrix(x, label = train_resid$residual)
+
+  xgboost::xgb.train(
+    params = xgb_params_from(best),
+    data = dtrain,
+    nrounds = as.integer(best$best_nrounds),
+    verbose = 0
+  )
+}
+
+model_hybrid_xgb <- setNames(
+  lapply(moda_list, fit_final_residual_xgb),
+  moda_list
+)
+
+# Prediksi testing hybrid: SARIMA-AICc (awal) sebagai komponen rataan.
+# Fungsi mengembalikan prediksi testing dan riwayat standardized residual
+# (OOF + testing) yang dipakai sebagai lag pada tahap forecasting.
+predict_hybrid_testing <- function(moda) {
+  scale_m <- oof_resid_scale[[moda]]
+  shrink_m <- tuning_hybrid[[moda]]$best_params$shrink
+  train_m <- train_data %>% dplyr::filter(Moda == moda) %>% dplyr::arrange(ds)
+  full_m <- data %>% dplyr::filter(Moda == moda) %>% dplyr::arrange(ds)
+  z_train <- log_transform_moda(train_m$y, moda)
+  z_full <- log_transform_moda(full_m$y, moda)
+  # Komponen rataan: SARIMA-AICc awal, objek yang sama dengan baseline rolling
+  # (spesifikasi selected_by_aicc, estimasi ML pada data training).
+  base_fit <- selected_models[[moda]]
+
+  # Riwayat standardized residual berbasis kalender (origin OOF gagal = NA).
+  resid_hist <- oof_residual_full[[moda]] %>%
+    dplyr::transmute(ds, residual = residual)
+  test_idx <- which(full_m$ds >= as.Date("2023-01-01"))
+  output <- vector("list", length(test_idx))
+  history_z <- z_train
+
+  for (j in seq_along(test_idx)) {
+    i <- test_idx[j]
+    updated_base <- forecast::Arima(history_z, model = base_fit)
+    base_pred <- as.numeric(forecast::forecast(updated_base, h = 1)$mean[1])
+
+    lags <- get_resid_lags(resid_hist, full_m$ds[i])
+    feature_row <- make_residual_feature_table(full_m$ds[i], moda) %>%
+      dplyr::mutate(
+        resid_lag_1 = lags[["resid_lag_1"]],
+        resid_lag_2 = lags[["resid_lag_2"]],
+        resid_lag_3 = lags[["resid_lag_3"]],
+        resid_lag_12 = lags[["resid_lag_12"]]
+      ) %>%
+      dplyr::select(dplyr::all_of(xgb_residual_features))
+    x_new <- as.matrix(feature_row); storage.mode(x_new) <- "double"
+    correction_unshrunk <- as.numeric(predict(model_hybrid_xgb[[moda]], x_new))
+    correction_standardized <- shrink_m * correction_unshrunk
+    correction_raw <- scale_m * correction_standardized
+    hybrid_pred_z <- base_pred + correction_raw
+    hybrid_pred_y <- inv_log_transform_moda(hybrid_pred_z, moda)
+    if (!is.finite(hybrid_pred_y)) stop("Inverse transform tidak valid: ", moda)
+    hybrid_pred_y <- max(0, hybrid_pred_y)
+
+    # Setelah prediksi dibuat, aktual bulan t boleh dipakai untuk update berikutnya.
+    actual_error <- as.numeric(z_full[i] - base_pred)
+    actual_standardized <- winsorize_resid(actual_error / scale_m)
+    resid_hist <- dplyr::bind_rows(
+      resid_hist, tibble::tibble(ds = full_m$ds[i], residual = actual_standardized)
+    )
+    history_z <- c(history_z, z_full[i])
+
+    output[[j]] <- tibble::tibble(
+      ds = full_m$ds[i], Moda = moda, Actual = full_m$y[i],
+      Predicted = hybrid_pred_y,
+      SARIMA_AICc_Mean = base_pred,
+      Resid_Scale = scale_m,
+      XGBoost_Unshrunk_Correction = correction_unshrunk,
+      XGBoost_Standardized_Correction = correction_standardized,
+      XGBoost_Residual_Correction = correction_raw
+    )
+  }
+  list(pred = dplyr::bind_rows(output), hist = resid_hist)
+}
+
+hybrid_testing_result <- setNames(
+  lapply(moda_list, predict_hybrid_testing),
+  moda_list
+)
+prediksi_hybrid_testing <- dplyr::bind_rows(
+  lapply(hybrid_testing_result, function(x) x$pred)
+)
+# Riwayat standardized residual sampai September 2026 untuk forecasting.
+resid_history_after_test <- lapply(hybrid_testing_result, function(x) x$hist)
+
+
+hitung_metrik_forecast <- function(actual, predicted) {
+
+  actual <- as.numeric(actual)
+  predicted <- as.numeric(predicted)
+
+  valid <- is.finite(actual) & is.finite(predicted)
+
+  actual <- actual[valid]
+  predicted <- predicted[valid]
+
+  if (length(actual) == 0) {
+    stop("Tidak ada observasi valid untuk evaluasi.")
+  }
+
+  error <- actual - predicted
+
+  tibble(
+    N = length(actual),
+    MAE = mean(abs(error)),
+    RMSE = sqrt(mean(error^2)),
+    MAPE = if (any(actual != 0)) {
+      mean(abs(error[actual != 0] / actual[actual != 0])) * 100
+    } else {
+      NA_real_
+    },
+    WAPE = if (sum(abs(actual)) > 0) {
+      sum(abs(error)) / sum(abs(actual)) * 100
+    } else {
+      NA_real_
+    }
+  )
+}
+
+# Evaluasi model SARIMA-XGBoost.
+evaluation_hybrid <- prediksi_hybrid_testing %>%
+  group_by(Moda) %>%
+  group_modify(~ hitung_metrik_forecast(.x$Actual, .x$Predicted)) %>%
+  ungroup() %>%
+  arrange(match(Moda, moda_list))
+
+evaluation_hybrid
+```
+
+# Perbandingan Model
+
+```{r}
+# PERBANDINGAN: SARIMA-GARCH vs SARIMA-XGBoost
+# Periode testing yang sama (Jan 2023 - Sep 2026), rolling one-step-ahead.
+
+lab_int <- "SARIMA-GARCH"
+lab_hyb <- "SARIMA-XGBoost"
+
+# 1. Gabungkan prediksi kedua model
+prediksi_bandingan <- dplyr::bind_rows(
+  prediksi_sarima_intervention %>%
+    dplyr::transmute(ds, Moda, Actual, Predicted, Model = lab_int),
+  prediksi_hybrid_testing %>%
+    dplyr::transmute(ds, Moda, Actual, Predicted, Model = lab_hyb)
+)
+
+# Pastikan tanggal dan aktual sejajar di setiap moda
+for (m in moda_list) {
+  a <- prediksi_bandingan %>% dplyr::filter(Moda == m, Model == lab_int) %>% dplyr::arrange(ds)
+  b <- prediksi_bandingan %>% dplyr::filter(Moda == m, Model == lab_hyb) %>% dplyr::arrange(ds)
+  stopifnot(nrow(a) == nrow(b), all(a$ds == b$ds), all(abs(a$Actual - b$Actual) < 1e-8))
+}
+
+# 2. Metrik per moda dan model
+evaluation_bandingan <- prediksi_bandingan %>%
+  dplyr::group_by(Moda, Model) %>%
+  dplyr::group_modify(~ hitung_metrik_forecast(.x$Actual, .x$Predicted)) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(match(Moda, moda_list), RMSE)
+
+evaluation_bandingan
+
+# 3. Ringkasan berdampingan + persentase perbaikan Hybrid
+#    (positif = Hybrid lebih baik / galat lebih kecil)
+eval_int <- evaluation_bandingan %>%
+  dplyr::filter(Model == lab_int) %>%
+  dplyr::select(Moda, MAE, RMSE, MAPE, WAPE) %>%
+  dplyr::rename_with(~ paste0(.x, "_IntGARCH"), .cols = -Moda)
+
+eval_hyb <- evaluation_bandingan %>%
+  dplyr::filter(Model == lab_hyb) %>%
+  dplyr::select(Moda, MAE, RMSE, MAPE, WAPE) %>%
+  dplyr::rename_with(~ paste0(.x, "_Hybrid"), .cols = -Moda)
+
+ringkasan_bandingan <- eval_int %>%
+  dplyr::left_join(eval_hyb, by = "Moda") %>%
+  dplyr::mutate(
+    Perbaikan_MAE_persen  = 100 * (MAE_IntGARCH  - MAE_Hybrid)  / MAE_IntGARCH,
+    Perbaikan_RMSE_persen = 100 * (RMSE_IntGARCH - RMSE_Hybrid) / RMSE_IntGARCH,
+    Perbaikan_MAPE_persen = 100 * (MAPE_IntGARCH - MAPE_Hybrid) / MAPE_IntGARCH,
+    Terbaik_RMSE = ifelse(RMSE_Hybrid < RMSE_IntGARCH, lab_hyb, lab_int)
+  ) %>%
+  dplyr::arrange(match(Moda, moda_list))
+
+ringkasan_bandingan
+
+# 4. Uji Diebold-Mariano (galat satu langkah, loss kuadrat, dua sisi)
+#    Statistik negatif berarti galat Hybrid lebih kecil.
+dm_bandingan <- purrr::map_dfr(moda_list, function(m) {
+  h <- prediksi_bandingan %>% dplyr::filter(Moda == m, Model == lab_hyb) %>% dplyr::arrange(ds)
+  s <- prediksi_bandingan %>% dplyr::filter(Moda == m, Model == lab_int) %>% dplyr::arrange(ds)
+  e_h <- h$Actual - h$Predicted
+  e_s <- s$Actual - s$Predicted
+  
+  dm <- tryCatch(
+    forecast::dm.test(e_h, e_s, alternative = "two.sided", h = 1, power = 2),
+    error = function(e) NULL
+  )
+  
+  tibble::tibble(
+    Moda = m,
+    DM_Statistic = if (is.null(dm)) NA_real_ else as.numeric(dm$statistic),
+    P_Value = if (is.null(dm)) NA_real_ else dm$p.value,
+    Kesimpulan = dplyr::case_when(
+      is.null(dm) ~ "Uji DM gagal dihitung",
+      dm$p.value >= 0.05 ~ "Tidak berbeda signifikan (alpha 5%)",
+      as.numeric(dm$statistic) < 0 ~ "SARIMA-XGBoost signifikan lebih akurat",
+      TRUE ~ "SARIMA-GARCH signifikan lebih akurat"
+    )
+  )
+})
+
+dm_bandingan
+
+# 5. Visualisasi aktual vs prediksi kedua model
+ggplot2::ggplot() +
+  ggplot2::geom_line(
+    data = prediksi_bandingan %>% dplyr::filter(Model == lab_hyb),
+    ggplot2::aes(x = ds, y = Actual, color = "Actual"), linewidth = 0.7
+  ) +
+  ggplot2::geom_line(
+    data = prediksi_bandingan,
+    ggplot2::aes(x = ds, y = Predicted, color = Model), linewidth = 0.7
+  ) +
+  ggplot2::facet_wrap(~ Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  ggplot2::scale_color_manual(
+    values = c(
+      "Actual" = "black",
+      "SARIMA-GARCH" = "#E76F51",
+      "SARIMA-XGBoost" = "#1F77B4"
+    )
+  ) +
+  ggplot2::labs(
+    title = "SARIMA-GARCH vs SARIMA-XGBoost",
+    subtitle = "Rolling one-step-ahead evaluation, January 2023–September 2026",
+    x = "Period", y = "Arrivals", color = NULL
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+
+# 6. Visualisasi RMSE per moda
+ggplot2::ggplot(evaluation_bandingan, ggplot2::aes(x = Moda, y = RMSE, fill = Model)) +
+  ggplot2::geom_col(position = "dodge") +
+  ggplot2::scale_fill_manual(
+    values = c(
+      "SARIMA-GARCH" = "#E76F51",
+      "SARIMA-XGBoost" = "#1F77B4"
+    )
+  ) +
+  ggplot2::scale_x_discrete(labels = mode_labels) +
+  ggplot2::labs(title = "Testing RMSE by Entry Mode", x = NULL, y = "RMSE", fill = NULL) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+## Fitted Plot
+
+### SARIMA-GARCH
+
+```{r}
+# FITTED VALUE TRAINING SARIMA-GARCH
+fitted_sarima_intervention <- purrr::map_dfr(moda_list, function(moda) {
+  
+  train_m <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+  
+  fitted_z <- as.numeric(
+    fitted(model_sarima_intervention[[moda]])
+  )
+  
+  fitted_y <- inv_log_transform_moda(fitted_z, moda)
+  
+  tibble(
+    ds = train_m$ds,
+    Moda = moda,
+    Fitted = fitted_y,
+    Model = "SARIMA-GARCH"
+  ) %>%
+    filter(is.finite(Fitted))
+})
+```
+
+### SARIMA-XGBoost
+
+```{r}
+# FITTED VALUE TRAINING HYBRID SARIMA-XGBOOST
+
+fitted_hybrid_training <- purrr::map_dfr(moda_list, function(moda) {
+  
+  train_m <- train_data %>%
+    filter(Moda == moda) %>%
+    arrange(ds)
+  
+  z_train <- log_transform_moda(train_m$y, moda)
+  
+  # Residual OOF dan fitur XGBoost
+  oof_m <- oof_residuals[[moda]] %>%
+    arrange(ds)
+  
+  # Prediksi SARIMA OOF
+  base_pred <- z_train[
+    match(oof_m$ds, train_m$ds)
+  ] - oof_m$Mean_Error
+  
+  # Prediksi koreksi XGBoost
+  x_oof <- as.matrix(
+    oof_m[, xgb_residual_features, drop = FALSE]
+  )
+  
+  storage.mode(x_oof) <- "double"
+  
+  correction <- as.numeric(
+    predict(model_hybrid_xgb[[moda]], x_oof)
+  )
+  
+  # Koreksi hybrid
+  shrink_m <- tuning_hybrid[[moda]]$best_params$shrink
+  scale_m <- oof_resid_scale[[moda]]
+  
+  hybrid_fitted_z <- base_pred +
+    (shrink_m * scale_m * correction)
+  
+  hybrid_fitted_y <- inv_log_transform_moda(
+    hybrid_fitted_z, moda
+  )
+  
+  tibble(
+    ds = oof_m$ds,
+    Moda = moda,
+    Fitted = pmax(0, hybrid_fitted_y),
+    Model = "SARIMA-XGBoost"
+  ) %>%
+    filter(is.finite(Fitted))
+})
+```
+
+### Plot
+
+```{r}
+# PREDIKSI TESTING SARIMA-GARCH
+pred_sarima_test <- prediksi_sarima_intervention %>%
+  transmute(
+    ds, Moda,
+    Fitted = Predicted,
+    Model = "SARIMA-GARCH"
+  )
+
+# PREDIKSI TESTING HYBRID
+pred_hybrid_test <- prediksi_hybrid_testing %>%
+  transmute(
+    ds, Moda,
+    Fitted = Predicted,
+    Model = "SARIMA-XGBoost"
+  )
+
+# AKTUAL SELURUH PERIODE
+actual_plot <- data %>%
+  transmute(
+    ds, Moda,
+    Fitted = y,
+    Model = "Actual"
+  )
+
+# GABUNGKAN SELURUH DATA
+plot_comparison <- bind_rows(
+  actual_plot,
+  fitted_sarima_intervention,
+  pred_sarima_test,
+  fitted_hybrid_training,
+  pred_hybrid_test
+) %>%
+  arrange(Moda, Model, ds)
+```
+
+```{r}
+ggplot(
+  plot_comparison,
+  aes(
+    x = ds,
+    y = Fitted,
+    color = Model,
+    group = Model
+  )
+) +
+  geom_line(
+    linewidth = 0.65,
+    na.rm = TRUE
+  ) +
+  facet_wrap(
+    ~ Moda,
+    scales = "free_y",
+    ncol = 1,
+    labeller = mode_labeller
+  ) +
+  scale_color_manual(
+    values = c(
+      "Actual" = "black",
+      "SARIMA-GARCH" = "#E76F51",
+      "SARIMA-XGBoost" = "#2878B5"
+    )
+  ) +
+  scale_y_continuous(
+    labels = scales::label_comma()
+  ) +
+  scale_x_date(
+    date_breaks = "2 years",
+    date_labels = "%Y"
+  ) +
+  labs(
+    title = "Actual and Fitted Values",
+    subtitle = "January 2008 – September 2026",
+    x = "Year",
+    y = "International Tourist Arrivals",
+    color = "Model"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+    strip.text = element_text(
+      face = "bold"
+    ),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+```
+
+# Forecasting Setiap Pintu Masuk dan Total
+
+Forecast dibuat untuk 12 bulan setelah observasi terakhir (Oktober 2026
+sampai September 2027) pada seluruh seri (Total, Pintu Udara, Pintu
+Laut, dan Pintu Darat) menggunakan dua model: SARIMA-GARCH dan
+SARIMA-XGBoost. Kedua model diestimasi kembali dengan seluruh observasi
+hingga September 2026. Ramalan titik SARIMA-GARCH berasal dari persamaan
+rataan SARIMA (dengan variabel intervensi), sedangkan GARCH menghasilkan
+simpangan baku bersyarat. Pada model SARIMA-XGBoost, ramalan SARIMA-AICc
+(tanpa intervensi) ditambah koreksi residual XGBoost yang dibentuk
+secara rekursif.
+
+Dummy kalender untuk tanggal forecast diambil dari file kalender. Jika
+tanggal belum tersedia, dummy hari besar diisi nol.
+
+```{r}
+# 1. HORIZON FORECASTING
+forecast_horizon <- 12L
+last_date <- max(data$ds)
+
+future_dates <- seq.Date(
+  from = last_date %m+% months(1),
+  by = "month",
+  length.out = forecast_horizon
+)
+
+# 2. FORECAST SARIMA-GARCH
+forecast_sarima_garch_one_series <- function(moda, future_dates) {
+
+  hist_m <- data %>%
+    dplyr::filter(Moda == moda) %>%
+    dplyr::arrange(ds)
+
+  sp <- selected_by_aicc %>%
+    dplyr::filter(Moda == !!moda)
+
+  if (nrow(sp) != 1) {
+    stop("Orde SARIMA tidak ditemukan untuk: ", moda)
+  }
+
+  z_hist <- log_transform_moda(hist_m$y, moda)
+
+  xreg_hist <- make_intervention_xreg(hist_m$ds)
+  xreg_future <- make_intervention_xreg(future_dates)
+
+  sarima_final <- forecast::Arima(
+    z_hist,
+    order = c(sp$p, sp$d, sp$q),
+    seasonal = list(order = c(sp$P, sp$D, sp$Q), period = 12),
+    xreg = xreg_hist,
+    method = "ML"
+  )
+
+  mean_future <- as.numeric(
+    forecast::forecast(
+      sarima_final,
+      h = length(future_dates),
+      xreg = xreg_future
+    )$mean
+  )
+
+  # GARCH pada residual penuh (diskalakan, dengan cadangan solver)
+  res_garch <- fit_garch_scaled(residuals(sarima_final))
+  fc_sigma <- rugarch::ugarchforecast(
+    res_garch$fit,
+    n.ahead = length(future_dates)
+  )
+  sigma_future <- as.numeric(rugarch::sigma(fc_sigma)) * res_garch$scale
+
+  forecast_y <- inv_log_transform_moda(mean_future, moda)
+
+  if (any(!is.finite(forecast_y))) {
+    stop("Inverse transform tidak valid: ", moda)
+  }
+
+  tibble::tibble(
+    ds = as.Date(future_dates),
+    Moda = moda,
+    SARIMA_Mean = mean_future,
+    Conditional_SD = sigma_future,
+    Forecast = pmax(0, forecast_y),
+    Model = "SARIMA-GARCH"
+  )
+}
+```
+
+```{r}
+# 3. FORECAST HYBRID SARIMA-XGBOOST
+make_future_break_features <- function(dates, moda) {
+  
+  out <- tibble::tibble(
+    ds = as.Date(dates),
+    Moda = moda
+  )
+  
+  dates_moda <- break_dates %>%
+    dplyr::filter(Moda == moda) %>%
+    dplyr::arrange(Tanggal_Break) %>%
+    dplyr::pull(Tanggal_Break)
+  
+  for (k in seq_along(break_feature_names)) {
+    
+    nm <- break_feature_names[k]
+    
+    if (length(dates_moda) >= k) {
+      out[[nm]] <- as.integer(out$ds >= dates_moda[k])
+    } else {
+      out[[nm]] <- 0L
+    }
+  }
+  
+  out
+}
+
+
+forecast_hybrid_one_series <- function(moda, future_dates) {
+  
+  sp <- selected_by_aicc %>%
+    dplyr::filter(Moda == !!moda)
+  
+  scale_m <- oof_resid_scale[[moda]]
+  shrink_m <- tuning_hybrid[[moda]]$best_params$shrink
+  
+  # Seluruh data historis
+  hist_m <- data %>%
+    dplyr::filter(Moda == moda) %>%
+    dplyr::arrange(ds)
+  
+  z_hist <- log_transform_moda(hist_m$y, moda)
+  
+  # SARIMA-AICc diestimasi ulang menggunakan seluruh data
+  sarima_final <- forecast::Arima(
+    z_hist,
+    order = c(sp$p, sp$d, sp$q),
+    seasonal = list(
+      order = c(sp$P, sp$D, sp$Q),
+      period = 12
+    ),
+    method = "ML"
+  )
+  
+  # Forecast komponen SARIMA
+  base_future <- as.numeric(
+    forecast::forecast(
+      sarima_final,
+      h = length(future_dates)
+    )$mean
+  )
+  
+  # Fitur kalender dan structural break
+  future_features <- tibble::tibble(
+    ds = as.Date(future_dates)
+  ) %>%
+    dplyr::left_join(
+      calendar_features,
+      by = "ds"
+    ) %>%
+    dplyr::left_join(
+      make_future_break_features(future_dates, moda) %>%
+        dplyr::select(-Moda),
+      by = "ds"
+    )
+  
+  # Fitur musiman
+  month_num <- lubridate::month(future_features$ds)
+  
+  future_features$month_sin <- sin(
+    2 * pi * month_num / 12
+  )
+  
+  future_features$month_cos <- cos(
+    2 * pi * month_num / 12
+  )
+  
+  # Memastikan seluruh fitur tersedia
+  for (nm in c(calendar_dummy_features, break_feature_names)) {
+    
+    if (!nm %in% names(future_features)) {
+      future_features[[nm]] <- 0L
+    }
+    
+    future_features[[nm]][
+      is.na(future_features[[nm]])
+    ] <- 0L
+  }
+  
+  # Riwayat standardized residual sampai September 2026
+  resid_hist <- resid_history_after_test[[moda]]
+  
+  correction_standardized <- numeric(length(future_dates))
+  correction_raw <- numeric(length(future_dates))
+  
+  # Forecast koreksi XGBoost secara rekursif
+  for (j in seq_along(future_dates)) {
+    
+    lags <- get_resid_lags(
+      resid_hist,
+      as.Date(future_dates[j])
+    )
+    
+    feature_row <- future_features[j, , drop = FALSE] %>%
+      dplyr::mutate(
+        resid_lag_1 = lags[["resid_lag_1"]],
+        resid_lag_2 = lags[["resid_lag_2"]],
+        resid_lag_3 = lags[["resid_lag_3"]],
+        resid_lag_12 = lags[["resid_lag_12"]]
+      ) %>%
+      dplyr::select(
+        dplyr::all_of(xgb_residual_features)
+      )
+    
+    x_new <- as.matrix(feature_row)
+    storage.mode(x_new) <- "double"
+    
+    correction_standardized[j] <- shrink_m *
+      as.numeric(
+        predict(model_hybrid_xgb[[moda]], x_new)
+      )
+    
+    correction_raw[j] <- scale_m *
+      correction_standardized[j]
+    
+    # Residual masa depan diestimasi menggunakan koreksi sebelumnya
+    resid_hist <- dplyr::bind_rows(
+      resid_hist,
+      tibble::tibble(
+        ds = as.Date(future_dates[j]),
+        residual = correction_standardized[j]
+      )
+    )
+  }
+  
+  # Komponen Hybrid
+  hybrid_future_z <- base_future + correction_raw
+  
+  # Inverse transform
+  hybrid_future_y <- inv_log_transform_moda(
+    hybrid_future_z,
+    moda
+  )
+  
+  if (any(!is.finite(hybrid_future_y))) {
+    stop("Forecast Hybrid tidak valid: ", moda)
+  }
+  
+  tibble::tibble(
+    ds = as.Date(future_dates),
+    Moda = moda,
+    SARIMA_AICc_Mean = base_future,
+    Resid_Scale = scale_m,
+    XGBoost_Standardized_Correction = correction_standardized,
+    XGBoost_Residual_Correction = correction_raw,
+    Forecast = pmax(0, hybrid_future_y),
+    Model = "SARIMA-XGBoost"
+  )
+}
+```
+
+```{r}
+# 4. MENJALANKAN KEDUA MODEL PADA SELURUH SERI
+forecast_intgarch_all <- purrr::map_dfr(
+  moda_list,
+  function(moda) forecast_sarima_garch_one_series(moda, future_dates)
+)
+
+forecast_hybrid_all <- purrr::map_dfr(
+  moda_list,
+  function(moda) forecast_hybrid_one_series(moda, future_dates)
+)
+
+forecast_final <- dplyr::bind_rows(
+  forecast_intgarch_all %>% dplyr::select(ds, Moda, Model, Forecast),
+  forecast_hybrid_all %>% dplyr::select(ds, Moda, Model, Forecast)
+) %>%
+  dplyr::mutate(Moda = factor(Moda, levels = moda_list)) %>%
+  dplyr::arrange(Moda, Model, ds)
+
+# Tabel forecast berdampingan
+forecast_final %>%
+  tidyr::pivot_wider(names_from = Model, values_from = Forecast) %>%
+  dplyr::arrange(Moda, ds)
+```
+
+## Visualisasi Forecasting
+
+```{r}
+ggplot2::ggplot(
+  forecast_final,
+  ggplot2::aes(x = ds, y = Forecast, color = Model, group = Model)
+) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_point(size = 1.6) +
+  ggplot2::facet_wrap(~Moda, scales = "free_y", ncol = 1, labeller = mode_labeller) +
+  ggplot2::scale_color_manual(
+    values = c(
+      "SARIMA-GARCH" = "#E76F51",
+      "SARIMA-XGBoost" = "#2878B5"
+    )
+  ) +
+  ggplot2::scale_y_continuous(labels = scales::label_comma()) +
+  ggplot2::scale_x_date(date_breaks = "1 month", date_labels = "%b %Y") +
+  ggplot2::labs(
+    title = "International Tourist Arrival Forecasts",
+    subtitle = paste0(
+      format(min(future_dates), "%B %Y"), " - ",
+      format(max(future_dates), "%B %Y")
+    ),
+    x = "Period",
+    y = "Arrivals",
+    color = "Model"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    strip.text = ggplot2::element_text(face = "bold"),
+    axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+    legend.position = "bottom",
+    panel.grid.minor = ggplot2::element_blank()
+  )
+```
